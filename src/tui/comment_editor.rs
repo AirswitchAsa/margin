@@ -1,11 +1,6 @@
-use super::put;
 use super::text;
-use super::theme::Theme;
 use crate::review::{LineRange, Side};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +53,10 @@ impl TextArea {
 
     pub fn text(&self) -> String {
         self.lines.join("\n")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.iter().all(String::is_empty)
     }
 
     pub fn is_blank(&self) -> bool {
@@ -198,6 +197,7 @@ impl TextArea {
             KeyCode::Char('w') if ctrl => self.delete_word_back(),
             KeyCode::Char('h') if ctrl => self.backspace(),
             KeyCode::Char('d') if ctrl => self.delete(),
+            KeyCode::Char('j') if ctrl => self.newline(),
             KeyCode::Char(c) if !ctrl && !alt => self.insert_char(c),
             _ => return false,
         }
@@ -205,7 +205,7 @@ impl TextArea {
     }
 
     /// Soft-wrapped visual lines and the cursor's (row, column) among them.
-    fn visual(&self, width: usize) -> (Vec<String>, (usize, usize)) {
+    pub fn visual(&self, width: usize) -> (Vec<String>, (usize, usize)) {
         let width = width.max(2);
         let mut out = Vec::new();
         let mut cursor = (0, 0);
@@ -237,67 +237,6 @@ impl TextArea {
         }
         (out, cursor)
     }
-}
-
-pub fn height(body_height: u16) -> u16 {
-    10.min(body_height.saturating_sub(3)).max(3)
-}
-
-/// Draws the editor into `area` and returns where the terminal cursor goes.
-pub fn render(
-    state: &EditorState,
-    theme: &Theme,
-    area: Rect,
-    buf: &mut Buffer,
-) -> Option<(u16, u16)> {
-    if area.height < 2 || area.width < 4 {
-        return None;
-    }
-    buf.set_style(area, Style::new().bg(theme.background).fg(theme.foreground));
-    for y in area.y..area.y + area.height {
-        for x in area.x..area.x + area.width {
-            buf[(x, y)].set_symbol(" ");
-        }
-    }
-    let rule = "─".repeat(area.width as usize);
-    put(
-        buf,
-        area,
-        area.x,
-        area.y,
-        &rule,
-        Style::new().fg(theme.border),
-    );
-    let title = text::truncate_left(
-        &text::label(&state.title),
-        area.width.saturating_sub(4) as usize,
-    );
-    put(
-        buf,
-        area,
-        area.x + 1,
-        area.y,
-        &format!(" {title} "),
-        Style::new().fg(theme.focus).add_modifier(Modifier::BOLD),
-    );
-    let width = area.width.saturating_sub(2) as usize;
-    let rows = area.height as usize - 1;
-    let (lines, (cursor_row, cursor_col)) = state.text.visual(width);
-    let scroll = (cursor_row + 1).saturating_sub(rows);
-    for (offset, line) in lines.iter().skip(scroll).take(rows).enumerate() {
-        put(
-            buf,
-            area,
-            area.x + 1,
-            area.y + 1 + offset as u16,
-            line,
-            Style::new().fg(theme.foreground),
-        );
-    }
-    Some((
-        area.x + 1 + cursor_col as u16,
-        area.y + 1 + (cursor_row - scroll) as u16,
-    ))
 }
 
 #[cfg(test)]

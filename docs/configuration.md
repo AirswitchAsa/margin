@@ -16,14 +16,15 @@ start until they are fixed.
 | `show_files` | `true` | Show the Files panel |
 | `show_comments` | `true` | Show the Comments panel |
 | `line_numbers` | `true` | Show line numbers in the viewer |
-| `wrap_lines` | `false` | Wrap long lines instead of scrolling horizontally |
+| `wrap_lines` | `true` | Wrap long lines instead of scrolling horizontally |
 | `mouse` | `true` | Enable mouse support |
-| `inline_comments` | `false` | Show a one-line preview under commented code |
+| `inline_comments` | `true` | Show comments between the code lines they refer to. When `false`, the viewer only marks commented lines and comments are read in the panel. |
 
 The viewer always gets the remaining width and keeps at least 40 columns: on
 narrow terminals the side panels collapse, the unfocused one first. Panel
-visibility, panel widths and wrapping changed while Margin is running are
-remembered per worktree and take precedence over this file.
+visibility, panel widths, wrapping and the side-by-side diff changed while
+Margin is running are remembered per worktree and take precedence over this
+file.
 
 ## `[diff]`
 
@@ -31,6 +32,7 @@ remembered per worktree and take precedence over this file.
 |---|---|---|
 | `context_lines` | `3` | Unchanged lines shown around each hunk |
 | `intraline_highlighting` | `true` | Mark the changed words within a modified line |
+| `split` | `false` | Show diffs side by side. Needs 60 columns in the viewer; narrower, the unified diff is shown. |
 
 ## `[editor]`
 
@@ -68,11 +70,15 @@ directory = ["nvim", "{directory}"]
 terminal = true
 ```
 
+To open the project folder somewhere else, set `directory` on its own, for
+example `directory = ["open", "{directory}"]` for Finder.
+
 Without `file` or `directory`, Margin uses `$VISUAL`, then `$EDITOR`. It knows
 the line syntax of `vi`, `vim`, `nvim`, `nano`, `emacs`, `micro`, `kak`, `hx`,
 `helix`, `code`, `code-insiders`, `codium`, `cursor`, `windsurf`, `zed` and `subl`; other editors receive
 only the file path and are assumed to run in the terminal. With no editor at
-all, `e` reports a configuration error.
+all, `e` reports a configuration error and `E` opens the project folder in the
+file manager (`open` on macOS, `xdg-open` on Linux).
 
 Editing always targets the working tree. When the cursor is on a removed line,
 the nearest current line is opened and Margin says so. When a historical scope
@@ -120,7 +126,7 @@ actions in the same context is an error; rebind or disable one of them.
 | `toggle_files` | `[` | Toggle Files panel |
 | `toggle_comments` | `]` | Toggle Comments panel |
 | `open_editor` | `e` | Open current file in editor |
-| `open_project` | `shift+e` | Open project in editor |
+| `open_project` | `shift+e` | Open the project folder in the editor or file manager |
 | `refresh` | `r` | Refresh |
 | `help` | `?` | Show help |
 | `quit` | `q`, `ctrl+c` | Quit |
@@ -149,20 +155,25 @@ actions in the same context is an error; rebind or disable one of them.
 |---|---|---|
 | `move_down` | `j`, `down` | Move cursor down |
 | `move_up` | `k`, `up` | Move cursor up |
-| `scroll_left` | `h`, `left` | Scroll left |
-| `scroll_right` | `l`, `right` | Scroll right |
+| `scroll_left` | `h`, `left` | Scroll left; side by side, move to the old side |
+| `scroll_right` | `l`, `right` | Scroll right; side by side, move to the new side |
 | `half_page_down` | `ctrl+d`, `pagedown` | Half page down |
 | `half_page_up` | `ctrl+u`, `pageup` | Half page up |
 | `top` | `g`, `home` | Jump to beginning |
 | `bottom` | `shift+g`, `end` | Jump to end |
-| `next_hunk` | `n` | Next hunk, or next search match |
-| `previous_hunk` | `shift+n` | Previous hunk, or previous search match |
+| `next_hunk` | `n` | Next change |
+| `previous_hunk` | `shift+n` | Previous change |
 | `select_range` | `v` | Toggle range selection |
-| `add_comment` | `c` | Add a comment, or edit the one on this line |
+| `add_comment` | `c` | Comment on the line or selection; on a comment, edit it |
 | `file_comment` | `shift+c` | Comment on the whole file |
-| `toggle_source` | `s` | Toggle Diff / Source |
+| `toggle_source` | `s` | Switch between the changes and the whole file |
+| `toggle_split` | `t` | Toggle side-by-side diff |
 | `search` | `/` | Search code |
-| `expand_context` | `o`, `enter` | Expand folded context |
+| `expand_context` | `enter`, `o` | Unfold hidden lines; on a comment, fold or unfold it |
+| `toggle_comment` | `z` | Fold or unfold the comments on this line |
+| `toggle_all_comments` | `shift+z` | Fold or unfold every comment in the file |
+| `toggle_resolution` | `x` | Resolve or reopen the comment here |
+| `delete` | `d` | Delete the comment here (asks first) |
 | `toggle_wrap` | `w` | Toggle line wrapping |
 
 ### `comments`
@@ -182,18 +193,18 @@ actions in the same context is an error; rebind or disable one of them.
 
 | Action | Default | |
 |---|---|---|
-| `submit` | `ctrl+s`, `ctrl+enter`, `alt+enter` | Submit comment |
+| `submit` | `enter`, `ctrl+s` | Save comment |
+| `newline` | `alt+enter`, `shift+enter`, `ctrl+j` | Start a new line |
 | `cancel` | `esc`, `ctrl+c` | Discard draft |
 
-`enter` inserts a newline. `ctrl+enter` only works in terminals that report it
-as a distinct key.
+`shift+enter` only works in terminals that report it as a distinct key.
 
 ### `search`
 
 | Action | Default | |
 |---|---|---|
-| `confirm` | `enter` | Accept |
-| `cancel` | `esc`, `ctrl+c` | Cancel search |
+| `confirm` | `enter` | Next match in a file; open the chosen file; keep the comment filter |
+| `cancel` | `esc`, `ctrl+c` | Close and clear the search |
 | `next_result` | `down`, `ctrl+n` | Next result |
 | `previous_result` | `up`, `ctrl+p` | Previous result |
 
@@ -204,7 +215,7 @@ Used by the delete confirmation and the help screen.
 | Action | Default | |
 |---|---|---|
 | `confirm` | `y`, `enter` | Confirm |
-| `cancel` | `n`, `esc`, `q`, `ctrl+c` | Close or cancel |
+| `cancel` | `esc`, `n`, `q`, `ctrl+c` | Close or cancel |
 | `move_down` | `j`, `down` | Scroll down |
 | `move_up` | `k`, `up` | Scroll up |
 
@@ -214,7 +225,7 @@ Built-in themes:
 
 | Name | |
 |---|---|
-| `terminal` | Default. Only the terminal's sixteen colours and its own background; diff lines are marked by their sign and line-number colour rather than a tint. |
+| `terminal` | Default. Text in the terminal's sixteen colours on its own background. Margin asks the terminal for its background and foreground and blends the quiet shades for bars, hover and diff tints from them; a terminal that does not answer gets no shading. |
 | `sora`, `washi`, `sakura`, `fuji`, `ruri` | Light palettes |
 | `yozora`, `sumi`, `hisui`, `shinonome`, `yamabuki` | Dark palettes |
 
@@ -260,6 +271,8 @@ Colours are `#rrggbb`, a 256-colour index (`0`–`255`), an ANSI name (`black`,
 | `focus` | Focused panel title, cursor bar |
 | `selection` | Background of selected rows and ranges |
 | `cursor` | Background of the cursor line |
+| `surface` | Background of the header, footer, comment blocks and folded lines |
+| `hover` | Background under the pointer, of active tabs and of key hints |
 | `diff.added.background`, `diff.deleted.background` | Diff line tints |
 | `diff.added.foreground`, `diff.deleted.foreground` | Diff signs and line numbers |
 | `diff.added.emphasis`, `diff.deleted.emphasis` | Changed words within a line |

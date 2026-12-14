@@ -1,6 +1,6 @@
 use super::text;
 use super::theme::Theme;
-use super::{bar, put};
+use super::{Attention, bar, chip, fill, put};
 use crate::git::{ChangedFile, Status};
 use crate::review::{Comment, Side};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -11,8 +11,8 @@ use ratatui::style::{Modifier, Style};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const HEADER_ROWS: u16 = 2;
-const CHANGES_TAB: (u16, u16) = (1, 8);
-const ALL_TAB: (u16, u16) = (10, 13);
+const CHANGES_TAB: (u16, u16) = (0, 9);
+const ALL_TAB: (u16, u16) = (9, 14);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Node {
@@ -242,33 +242,25 @@ fn status_style(status: Status, theme: &Theme) -> Style {
 pub fn render(
     state: &FilesState,
     open: Option<&str>,
-    focused: bool,
+    Attention { focused, hover }: Attention,
     theme: &Theme,
     area: Rect,
     buf: &mut Buffer,
 ) {
     let muted = Style::new().fg(theme.muted);
-    let active = if focused {
-        Style::new().fg(theme.focus).add_modifier(Modifier::BOLD)
-    } else {
-        Style::new()
-            .fg(theme.foreground)
-            .add_modifier(Modifier::BOLD)
-    };
-    let (changes, all) = if state.all {
-        (muted, active)
-    } else {
-        (active, muted)
-    };
-    put(
-        buf,
-        area,
-        area.x + CHANGES_TAB.0,
-        area.y,
-        "Changes",
-        changes,
-    );
-    put(buf, area, area.x + ALL_TAB.0, area.y, "All", all);
+    let hover = hover.filter(|(x, _)| *x >= area.x && *x < area.x + area.width);
+    for (label, tab, all) in [(" Changes ", CHANGES_TAB, false), (" All ", ALL_TAB, true)] {
+        let hovered =
+            hover.is_some_and(|(x, y)| y == area.y && (tab.0..tab.1).contains(&(x - area.x)));
+        chip(
+            buf,
+            area,
+            (area.x + tab.0, area.y),
+            label,
+            (state.all == all, hovered, focused),
+            theme,
+        );
+    }
 
     let top = area.y + HEADER_ROWS;
     let height = area.height.saturating_sub(HEADER_ROWS) as usize;
@@ -292,6 +284,8 @@ pub fn render(
         let selected = state.scroll + offset == state.selected;
         if selected {
             bar(buf, area, y, focused, theme);
+        } else if hover.is_some_and(|(_, hy)| hy == y) {
+            fill(buf, Rect::new(area.x, y, area.width, 1), theme.hover);
         }
         let mut right = String::new();
         if let Some(status) = node.status {

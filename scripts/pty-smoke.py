@@ -99,14 +99,20 @@ os.write(fd, b"jc")
 read(0.3)
 os.write(fd, b"smoke comment")
 read(0.2)
-os.write(fd, b"\x13")
+os.write(fd, b"\x1b\r")
+os.write(fd, b"second line")
+read(0.2)
+os.write(fd, b"\r")
 out = read(0.8)
 comments = state()["comments"]
-check("persists a comment on submit", len(comments) == 1 and comments[0]["body"] == "smoke comment")
-check("shows the comment in the panel", "c_01src/lib.rs:2" in out)
+check(
+    "enter saves a comment and alt+enter adds a line",
+    len(comments) == 1 and comments[0]["body"] == "smoke comment\nsecond line",
+)
+check("shows the comment in the panel and inline", "c_01src/lib.rs:2" in out and "c_01line2" in out)
 
 margin("resolve", "c_01")
-check("reflects a CLI resolve while running", "Nocommentsyet" in read(1.5))
+check("reflects a CLI resolve while running", "c_01resolved" in read(1.5))
 margin("reopen", "c_01")
 check("reflects a CLI reopen while running", "c_01src/lib.rs:2" in read(1.5))
 

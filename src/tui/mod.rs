@@ -43,13 +43,57 @@ pub fn put(buf: &mut Buffer, clip: Rect, x: u16, y: u16, text: &str, style: Styl
     buf.set_stringn(x, y, text, room, style).0
 }
 
-/// Marks a selected list row: a bar at the left edge and, when the theme
-/// has one, the selection background.
-pub fn bar(buf: &mut Buffer, area: Rect, y: u16, focused: bool, theme: &Theme) {
-    if theme.selection != Color::Reset && focused {
-        let row = Rect::new(area.x, y, area.width, 1).intersection(buf.area);
-        buf.set_style(row, Style::new().bg(theme.selection));
+/// How the user is engaging with a side panel.
+#[derive(Clone, Copy, Debug)]
+pub struct Attention {
+    pub focused: bool,
+    pub hover: Option<(u16, u16)>,
+}
+
+pub fn fill(buf: &mut Buffer, rect: Rect, color: Color) {
+    if color != Color::Reset {
+        buf.set_style(rect.intersection(buf.area), Style::new().bg(color));
     }
+}
+
+/// A tab or toggle. `state` is (active, under the pointer, in the focused
+/// panel). Returns the next column.
+pub fn chip(
+    buf: &mut Buffer,
+    clip: Rect,
+    (x, y): (u16, u16),
+    label: &str,
+    (active, hovered, focused): (bool, bool, bool),
+    theme: &Theme,
+) -> u16 {
+    let style = match (active, focused) {
+        (true, true) => Style::new().fg(theme.focus).add_modifier(Modifier::BOLD),
+        (true, false) => Style::new()
+            .fg(theme.foreground)
+            .add_modifier(Modifier::BOLD),
+        (false, _) => Style::new().fg(theme.muted),
+    };
+    let background = if active {
+        theme.hover
+    } else if hovered {
+        theme.surface
+    } else {
+        Color::Reset
+    };
+    let end = put(buf, clip, x, y, label, style);
+    fill(buf, Rect::new(x, y, end.saturating_sub(x), 1), background);
+    end
+}
+
+/// Marks a selected list row: a bar at the left edge and, when the theme
+/// has one, a background that is stronger in the focused panel.
+pub fn bar(buf: &mut Buffer, area: Rect, y: u16, focused: bool, theme: &Theme) {
+    let background = if focused {
+        theme.selection
+    } else {
+        theme.surface
+    };
+    fill(buf, Rect::new(area.x, y, area.width, 1), background);
     let color = if focused { theme.focus } else { theme.muted };
     put(buf, area, area.x, y, "▌", Style::new().fg(color));
 }
@@ -62,15 +106,14 @@ fn rule(buf: &mut Buffer, area: Rect, y: u16, theme: &Theme) {
 fn header(app: &App, area: Rect, buf: &mut Buffer) {
     let theme = &app.theme;
     let muted = Style::new().fg(theme.muted);
+    fill(buf, area, theme.surface);
     let x = put(
         buf,
         area,
         area.x + 1,
         area.y,
         "margin",
-        Style::new()
-            .fg(theme.foreground)
-            .add_modifier(Modifier::BOLD),
+        Style::new().fg(theme.focus).add_modifier(Modifier::BOLD),
     );
     let x = put(buf, area, x, area.y, " / ", muted);
     let name = text::label(&app.repo.name());
@@ -84,80 +127,123 @@ fn header(app: &App, area: Rect, buf: &mut Buffer) {
     );
     let counts = Counts::of(&app.comments);
     let files = app.changed.len();
-    let mut right = format!(
-        "{} · {files} {} · {} open",
-        text::label(&app.scope.spec.label()),
-        if files == 1 { "file" } else { "files" },
-        counts.open
-    );
+    let mut parts = vec![
+        (text::label(&app.scope.spec.label()), theme.foreground),
+        (
+            format!("{files} {}", if files == 1 { "file" } else { "files" }),
+            theme.muted,
+        ),
+        (
+            format!("{} open", counts.open),
+            if counts.open > 0 {
+                theme.comment_marker
+            } else {
+                theme.muted
+            },
+        ),
+    ];
     if counts.outdated > 0 {
-        right.push_str(&format!(" · {} outdated", counts.outdated));
+        parts.push((
+            format!("{} outdated", counts.outdated),
+            theme.comment_outdated,
+        ));
     }
-    let room = (area.x + area.width).saturating_sub(x + 3) as usize;
-    let right = text::truncate(&right, room);
-    let rx = (area.x + area.width).saturating_sub(text::width(&right) as u16 + 1);
-    put(buf, area, rx, area.y, &right, muted);
+    let width: usize = parts.iter().map(|(part, _)| text::width(part) + 3).sum();
+    let room = (area.x + area.width).saturating_sub(x + 2) as usize;
+    if width > room + 2 {
+        let scope = text::truncate(&parts[0].0, room.saturating_sub(1));
+        let rx = (area.x + area.width).saturating_sub(text::width(&scope) as u16 + 1);
+        put(buf, area, rx, area.y, &scope, muted);
+        return;
+    }
+    let mut rx = (area.x + area.width).saturating_sub(width as u16 - 2);
+    for (index, (part, color)) in parts.iter().enumerate() {
+        if index > 0 {
+            rx = put(buf, area, rx, area.y, " · ", muted);
+        }
+        rx = put(buf, area, rx, area.y, part, Style::new().fg(*color));
+    }
 }
 
-const HINTS: [(Context, &[(Action, &str)]); 6] = [
-    (
-        Context::Files,
-        &[
+/// The shortcuts worth showing for what the user is doing right now.
+fn hints(app: &App) -> &'static [(Action, &'static str)] {
+    match (&app.modal, app.focus) {
+        (Modal::Help { .. }, _) => &[(Action::Cancel, "Close"), (Action::MoveDown, "Scroll")],
+        (Modal::ConfirmDelete { .. }, _) => {
+            &[(Action::Confirm, "Delete"), (Action::Cancel, "Keep")]
+        }
+        (Modal::Editor(_), _) => &[
+            (Action::Submit, "Save"),
+            (Action::Newline, "New line"),
+            (Action::Cancel, "Discard"),
+        ],
+        (Modal::Search(search), _) => match search.target {
+            Focus::Viewer => &[
+                (Action::Confirm, "Next"),
+                (Action::PreviousResult, "Previous"),
+                (Action::Cancel, "Close"),
+            ],
+            Focus::Files => &[
+                (Action::Confirm, "Open"),
+                (Action::NextResult, "Next"),
+                (Action::Cancel, "Cancel"),
+            ],
+            Focus::Comments => &[(Action::Confirm, "Keep filter"), (Action::Cancel, "Clear")],
+        },
+        (Modal::None, Focus::Files) => &[
             (Action::Select, "Open"),
-            (Action::ToggleScope, "Changes/All"),
+            (Action::ToggleScope, "All files"),
             (Action::Search, "Search"),
+            (Action::OpenProject, "Open folder"),
+            (Action::FileComment, "Comment"),
+            (Action::OpenEditor, "Editor"),
             (Action::FocusNext, "Focus"),
             (Action::Help, "Help"),
             (Action::Quit, "Quit"),
         ],
-    ),
-    (
-        Context::Viewer,
-        &[
+        (Modal::None, Focus::Viewer) if app.viewer.comment_at_cursor().is_some() => &[
+            (Action::ExpandContext, "Fold"),
+            (Action::AddComment, "Edit"),
+            (Action::ToggleResolution, "Resolve"),
+            (Action::Delete, "Delete"),
+            (Action::ToggleAllComments, "Fold all"),
             (Action::FocusNext, "Focus"),
+            (Action::Help, "Help"),
+            (Action::Quit, "Quit"),
+        ],
+        (Modal::None, Focus::Viewer) => &[
             (Action::AddComment, "Comment"),
             (Action::SelectRange, "Select"),
-            (Action::ToggleSource, "Diff/Source"),
-            (Action::OpenEditor, "Editor"),
+            (Action::ToggleSource, "Diff/File"),
+            (Action::ToggleSplit, "Split"),
             (Action::Search, "Search"),
+            (Action::OpenEditor, "Editor"),
+            (Action::OpenProject, "Open folder"),
+            (Action::ToggleComment, "Fold"),
+            (Action::FocusNext, "Focus"),
             (Action::Help, "Help"),
+            (Action::Quit, "Quit"),
         ],
-    ),
-    (
-        Context::Comments,
-        &[
+        (Modal::None, Focus::Comments) => &[
             (Action::Jump, "Jump"),
             (Action::Edit, "Edit"),
             (Action::ToggleResolution, "Resolve"),
             (Action::Delete, "Delete"),
             (Action::ToggleResolved, "Resolved"),
             (Action::Search, "Search"),
+            (Action::FocusNext, "Focus"),
             (Action::Help, "Help"),
+            (Action::Quit, "Quit"),
         ],
-    ),
-    (
-        Context::CommentEditor,
-        &[(Action::Submit, "Submit"), (Action::Cancel, "Cancel")],
-    ),
-    (
-        Context::Search,
-        &[
-            (Action::Confirm, "Accept"),
-            (Action::NextResult, "Next"),
-            (Action::Cancel, "Cancel"),
-        ],
-    ),
-    (
-        Context::Dialog,
-        &[(Action::Confirm, "Yes"), (Action::Cancel, "No")],
-    ),
-];
+    }
+}
 
 /// Draws the footer and returns the cursor position of a text prompt.
 fn footer(app: &App, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
     let theme = &app.theme;
     let muted = Style::new().fg(theme.muted);
     let strong = Style::new().fg(theme.foreground);
+    fill(buf, area, theme.surface);
     let (status, status_style) = match (&app.status, &app.save_error) {
         (Some(status), _) => (
             text::label(&status.text),
@@ -176,7 +262,7 @@ fn footer(app: &App, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
         }
         (None, None) => ("All saved".to_owned(), muted),
     };
-    let status = text::truncate(&status, (area.width as usize * 3 / 5).max(12));
+    let status = text::truncate(&status, (area.width as usize / 2).max(12));
     let status_x = (area.x + area.width).saturating_sub(text::width(&status) as u16 + 1);
     put(buf, area, status_x, area.y, &status, status_style);
     let left = Rect::new(
@@ -194,6 +280,15 @@ fn footer(app: &App, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
             x = put(buf, left, x, area.y, &text::label(&search.query), strong);
             cursor = Some((x, area.y));
             x += 2;
+            if let (Focus::Viewer, Some((at, total))) = (search.target, app.viewer.match_position())
+            {
+                let count = if total == 0 {
+                    "no matches".to_owned()
+                } else {
+                    format!("{at}/{total}")
+                };
+                x = put(buf, left, x, area.y, &count, muted) + 2;
+            }
         }
         Modal::ConfirmDelete { id } => {
             let prompt = format!("Delete {id}? This cannot be undone.  ");
@@ -209,21 +304,48 @@ fn footer(app: &App, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
         _ => {}
     }
     let context = app.context();
-    let hints = HINTS
+    let hints: Vec<(String, &str)> = hints(app)
         .iter()
-        .find(|(c, _)| *c == context)
-        .map(|(_, hints)| *hints)
-        .unwrap_or(&[]);
-    for (action, label) in hints {
-        let Some(key) = app.keymap.hint(context, *action) else {
-            continue;
+        .filter_map(|(action, label)| Some((app.keymap.hint(context, *action)?, *label)))
+        .collect();
+    // Help and Quit stay visible however little room there is.
+    let pinned = match app.modal {
+        Modal::None => hints.len().min(2),
+        _ => 0,
+    };
+    let needed = |(key, label): &(String, &str)| text::width(key) + 2 + 1 + label.len() + 2;
+    let end = (left.x + left.width) as usize;
+    let reserved: usize = hints[hints.len() - pinned..].iter().map(needed).sum();
+    let mut shown = Vec::new();
+    let mut used = x as usize;
+    for (index, hint) in hints.iter().enumerate() {
+        let pin = index >= hints.len() - pinned;
+        let budget = if pin {
+            end
+        } else {
+            end.saturating_sub(reserved)
         };
-        let needed = text::width(&key) + 1 + label.len() + 2;
-        if x as usize + needed > (left.x + left.width) as usize {
-            break;
+        if used + needed(hint) > budget {
+            continue;
         }
-        x = put(buf, left, x, area.y, &key, strong);
-        x = put(buf, left, x + 1, area.y, label, muted) + 2;
+        used += needed(hint);
+        shown.push(hint);
+    }
+    for (key, label) in shown {
+        let key_end = put(
+            buf,
+            left,
+            x,
+            area.y,
+            &format!(" {key} "),
+            strong.add_modifier(Modifier::BOLD),
+        );
+        fill(
+            buf,
+            Rect::new(x, area.y, key_end.saturating_sub(x), 1),
+            theme.hover,
+        );
+        x = put(buf, left, key_end + 1, area.y, label, muted) + 2;
     }
     cursor
 }
@@ -313,9 +435,18 @@ fn clear(buf: &mut Buffer, area: Rect, theme: &Theme) {
 
 fn viewer_notice(app: &App) -> Option<String> {
     let viewer = &app.viewer;
+    if let Modal::Editor(editor) = &app.modal {
+        return Some(editor.title.clone());
+    }
     if viewer.selection.is_some() {
         let (low, high) = viewer.selection_bounds();
-        return Some(format!("Selecting {} rows", high - low + 1));
+        let lines = (low..=high)
+            .filter(|index| viewer.rows[*index].is_source() && viewer.is_selected(*index))
+            .count();
+        return Some(format!(
+            "Selecting {lines} {}",
+            if lines == 1 { "line" } else { "lines" }
+        ));
     }
     let data = viewer.data.as_ref()?;
     let short = |oid: &str| oid.chars().take(8).collect::<String>();
@@ -368,22 +499,30 @@ pub fn draw(app: &App, buf: &mut Buffer) -> Option<(u16, u16)> {
         files::render(
             &app.files,
             app.viewer.path(),
-            app.focus == Focus::Files && !modal_open,
+            Attention {
+                focused: app.focus == Focus::Files && !modal_open,
+                hover: app.hover,
+            },
             theme,
             files_area,
             buf,
         );
     }
-    if let Some(viewer_area) = app.viewer_area(&layout) {
-        let markers = app.markers();
-        viewer::View {
+    let mut cursor = None;
+    if let Some(viewer_area) = layout.viewer {
+        let editor = match &app.modal {
+            Modal::Editor(editor) => Some(editor),
+            _ => None,
+        };
+        cursor = viewer::View {
             state: &app.viewer,
             theme,
-            markers: &markers,
-            focused: app.focus == Focus::Viewer || matches!(app.modal, Modal::Editor(_)),
+            focused: app.focus == Focus::Viewer || editor.is_some(),
             line_numbers: app.config.ui.line_numbers,
-            inline_comments: app.config.ui.inline_comments,
             notice: viewer_notice(app),
+            selected: app.panel.selected.as_deref(),
+            hover: app.hover,
+            editor,
         }
         .render(viewer_area, buf);
     }
@@ -393,15 +532,14 @@ pub fn draw(app: &App, buf: &mut Buffer) -> Option<(u16, u16)> {
             &app.panel,
             &visible,
             Counts::of(&app.comments).open,
-            app.focus == Focus::Comments && !modal_open,
+            Attention {
+                focused: app.focus == Focus::Comments && !modal_open,
+                hover: app.hover,
+            },
             theme,
             comments_area,
             buf,
         );
-    }
-    let mut cursor = None;
-    if let (Modal::Editor(editor), Some(editor_area)) = (&app.modal, app.editor_area(&layout)) {
-        cursor = comment_editor::render(editor, theme, editor_area, buf);
     }
     if let Modal::Help { scroll } = app.modal {
         help(app, scroll, layout.body, buf);
@@ -467,6 +605,22 @@ impl Drop for Screen {
     }
 }
 
+/// Asks the terminal for its background and foreground so the terminal
+/// theme can shade its surfaces. Terminals that do not answer are given a
+/// short time and then left flat.
+fn terminal_colors(theme: &str) -> Option<(theme::Rgb, theme::Rgb)> {
+    if !theme.eq_ignore_ascii_case("terminal") {
+        return None;
+    }
+    let mut options = terminal_colorsaurus::QueryOptions::default();
+    options.timeout = Duration::from_millis(200);
+    let palette = terminal_colorsaurus::color_palette(options).ok()?;
+    Some((
+        palette.background.scale_to_8bit(),
+        palette.foreground.scale_to_8bit(),
+    ))
+}
+
 pub fn run(repo: Repo, config: Config, spec: ScopeSpec, source: bool) -> Result<()> {
     let keymap = KeyMap::new(&config.keybindings)
         .map_err(|errors| anyhow!("invalid keybindings:\n  {}", errors.join("\n  ")))?;
@@ -476,6 +630,7 @@ pub fn run(repo: Repo, config: Config, spec: ScopeSpec, source: bool) -> Result<
         &config.ui.theme,
         themes.as_deref(),
         ColorDepth::detect(&env),
+        terminal_colors(&config.ui.theme),
     )?;
     let (tx, rx) = mpsc::channel::<Msg>();
     let loader = Loader::threaded(&repo, &spec, config.diff.context_lines, tx.clone());

@@ -39,9 +39,9 @@ impl Default for UiConfig {
             show_files: true,
             show_comments: true,
             line_numbers: true,
-            wrap_lines: false,
+            wrap_lines: true,
             mouse: true,
-            inline_comments: false,
+            inline_comments: true,
         }
     }
 }
@@ -51,6 +51,8 @@ impl Default for UiConfig {
 pub struct DiffConfig {
     pub context_lines: u32,
     pub intraline_highlighting: bool,
+    /// Show diffs side by side when the viewer is wide enough.
+    pub split: bool,
 }
 
 impl Default for DiffConfig {
@@ -58,6 +60,7 @@ impl Default for DiffConfig {
         DiffConfig {
             context_lines: 3,
             intraline_highlighting: true,
+            split: false,
         }
     }
 }
@@ -115,7 +118,7 @@ mod tests {
         .unwrap();
         assert_eq!(config.ui.theme, "sumi");
         assert_eq!(config.ui.file_panel_width, Some(28));
-        assert!(config.ui.mouse && config.ui.line_numbers && !config.ui.wrap_lines);
+        assert!(config.ui.mouse && config.ui.line_numbers && config.ui.wrap_lines);
         assert_eq!(config.diff.context_lines, 5);
         assert!(config.diff.intraline_highlighting);
         assert_eq!(config.editor.terminal, None);

@@ -57,7 +57,9 @@ pub struct UiState {
     pub comment_panel_width: Option<u16>,
     pub collapsed_dirs: Vec<String>,
     pub show_resolved: bool,
-    pub wrap_lines: Option<bool>,
+    /// Set only while they differ from the configuration.
+    pub wrap: Option<bool>,
+    pub split: Option<bool>,
 }
 
 #[derive(Clone, Debug)]

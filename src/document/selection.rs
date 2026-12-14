@@ -28,6 +28,27 @@ pub fn resolve(rows: &[Row], a: usize, b: usize) -> Result<(Side, LineRange), &'
     Err(MIXED_SIDES)
 }
 
+/// Like `resolve`, for a side-by-side diff: only the rows that have a line
+/// on `side` count, so a selection in one pane never mixes sides.
+pub fn resolve_on(
+    rows: &[Row],
+    a: usize,
+    b: usize,
+    side: Side,
+) -> Result<(Side, LineRange), &'static str> {
+    let (lo, hi) = (a.min(b), a.max(b).min(rows.len().saturating_sub(1)));
+    let lines: Vec<u32> = rows
+        .get(lo..=hi)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|row| row.line_on(side))
+        .collect();
+    match (lines.iter().min(), lines.iter().max()) {
+        (Some(start), Some(end)) => Ok((side, LineRange::new(*start, *end))),
+        _ => resolve(rows, a, b),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +107,23 @@ mod tests {
         assert_eq!(
             resolve(&rows, 0, 1),
             Ok((Side::New, LineRange::new(40, 40)))
+        );
+    }
+
+    #[test]
+    fn side_by_side_selections_keep_to_one_pane() {
+        let rows = rows();
+        assert_eq!(
+            resolve_on(&rows, 1, 4, Side::New),
+            Ok((Side::New, LineRange::new(40, 42)))
+        );
+        assert_eq!(
+            resolve_on(&rows, 1, 4, Side::Old),
+            Ok((Side::Old, LineRange::new(40, 41)))
+        );
+        assert_eq!(
+            resolve_on(&rows, 3, 3, Side::Old),
+            Ok((Side::New, LineRange::new(41, 41)))
         );
     }
 

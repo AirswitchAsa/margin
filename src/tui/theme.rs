@@ -42,6 +42,10 @@ pub struct Theme {
     pub focus: Color,
     pub selection: Color,
     pub cursor: Color,
+    /// Quiet background of bars, bands and comment blocks.
+    pub surface: Color,
+    /// Background under the pointer and of active controls.
+    pub hover: Color,
     pub diff_added_bg: Color,
     pub diff_deleted_bg: Color,
     pub diff_added_fg: Color,
@@ -179,7 +183,7 @@ fn adapt(color: Color, depth: ColorDepth, background: bool) -> Color {
     }
 }
 
-const TOKENS: [&str; 30] = [
+const TOKENS: [&str; 32] = [
     "background",
     "foreground",
     "muted",
@@ -187,6 +191,8 @@ const TOKENS: [&str; 30] = [
     "focus",
     "selection",
     "cursor",
+    "surface",
+    "hover",
     "diff.added.background",
     "diff.deleted.background",
     "diff.added.foreground",
@@ -224,6 +230,8 @@ impl Theme {
             focus: Color::Cyan,
             selection: Color::Reset,
             cursor: Color::Reset,
+            surface: Color::Reset,
+            hover: Color::Reset,
             diff_added_bg: Color::Reset,
             diff_deleted_bg: Color::Reset,
             diff_added_fg: Color::Green,
@@ -252,6 +260,34 @@ impl Theme {
         }
     }
 
+    /// The terminal theme once the terminal has reported its own colours:
+    /// text stays in the sixteen ANSI colours, and the backgrounds that
+    /// give the interface depth are blended from the reported pair.
+    pub fn terminal_on(paper: Rgb, ink: Rgb) -> Theme {
+        let c = |(r, g, b): Rgb| Color::Rgb(r, g, b);
+        let light = is_light(paper);
+        let (add, remove, amber, accent) = if light {
+            (rgb(0x1a7f37), rgb(0xcf222e), rgb(0x94660a), rgb(0x0969da))
+        } else {
+            (rgb(0x3fb950), rgb(0xf85149), rgb(0xe6bd6c), rgb(0x58a6ff))
+        };
+        Theme {
+            muted: c(blend(ink, paper, 0.52)),
+            border: c(blend(ink, paper, 0.2)),
+            selection: c(blend(accent, paper, 0.26)),
+            cursor: c(blend(ink, paper, 0.09)),
+            surface: c(blend(ink, paper, 0.05)),
+            hover: c(blend(ink, paper, 0.13)),
+            diff_added_bg: c(blend(add, paper, 0.13)),
+            diff_deleted_bg: c(blend(remove, paper, 0.13)),
+            diff_added_emphasis: c(blend(add, paper, 0.32)),
+            diff_deleted_emphasis: c(blend(remove, paper, 0.32)),
+            comment_resolved: c(blend(ink, paper, 0.42)),
+            search_match: c(blend(amber, paper, 0.38)),
+            ..Theme::terminal()
+        }
+    }
+
     pub fn from_palette(p: &Palette) -> Theme {
         let c = |(r, g, b): Rgb| Color::Rgb(r, g, b);
         let amber = if is_light(p.paper) {
@@ -274,6 +310,8 @@ impl Theme {
             focus: c(p.progress),
             selection: c(blend(p.accent, p.paper, 0.3)),
             cursor: c(blend(p.ink, p.paper, 0.09)),
+            surface: c(blend(p.ink, p.paper, 0.05)),
+            hover: c(blend(p.ink, p.paper, 0.13)),
             diff_added_bg: c(blend(p.add, p.paper, 0.13)),
             diff_deleted_bg: c(blend(p.remove, p.paper, 0.13)),
             diff_added_fg: c(p.add),
@@ -326,6 +364,8 @@ impl Theme {
             "focus" => &mut self.focus,
             "selection" => &mut self.selection,
             "cursor" => &mut self.cursor,
+            "surface" => &mut self.surface,
+            "hover" => &mut self.hover,
             "diff.added.background" => &mut self.diff_added_bg,
             "diff.deleted.background" => &mut self.diff_deleted_bg,
             "diff.added.foreground" => &mut self.diff_added_fg,
@@ -393,7 +433,14 @@ impl Theme {
     }
 
     /// Resolves a theme by name: a file in `themes_dir` wins over a built-in.
-    pub fn load(name: &str, themes_dir: Option<&Path>, depth: ColorDepth) -> Result<Theme> {
+    /// `terminal` holds the terminal's own background and foreground when
+    /// it reported them.
+    pub fn load(
+        name: &str,
+        themes_dir: Option<&Path>,
+        depth: ColorDepth,
+        terminal: Option<(Rgb, Rgb)>,
+    ) -> Result<Theme> {
         let custom = themes_dir
             .map(|dir| dir.join(format!("{name}.toml")))
             .filter(|path| path.is_file());
@@ -403,6 +450,10 @@ impl Theme {
                     .with_context(|| format!("cannot read {}", path.display()))?;
                 Theme::from_toml(name, &text)
                     .with_context(|| format!("invalid theme {}", path.display()))?
+            }
+            None if name.eq_ignore_ascii_case("terminal") && terminal.is_some() => {
+                let (paper, ink) = terminal.unwrap_or_default();
+                Theme::terminal_on(paper, ink)
             }
             None => Theme::builtin(name).ok_or_else(|| {
                 anyhow!(
@@ -416,7 +467,9 @@ impl Theme {
 
     /// Degrades true-colour values for terminals that cannot show them.
     pub fn adapted(mut self, depth: ColorDepth) -> Theme {
-        const BACKGROUNDS: [&str; 8] = [
+        const BACKGROUNDS: [&str; 10] = [
+            "surface",
+            "hover",
             "background",
             "selection",
             "cursor",
@@ -502,6 +555,31 @@ mod tests {
         let sumi = Theme::builtin("sumi").unwrap();
         assert_eq!(sumi.background, Color::Rgb(0x19, 0x19, 0x19));
         let Color::Rgb(r, g, b) = sumi.diff_added_bg else {
+            panic!("expected rgb");
+        };
+        assert!(g > r && g > b && g < 0x50);
+    }
+
+    #[test]
+    fn the_terminal_theme_gains_depth_from_reported_colours() {
+        let flat = Theme::load("terminal", None, ColorDepth::TrueColor, None).unwrap();
+        assert_eq!(flat, Theme::terminal());
+        assert_eq!(flat.surface, Color::Reset);
+        let paper = (0x10, 0x10, 0x10);
+        let deep = Theme::load(
+            "terminal",
+            None,
+            ColorDepth::TrueColor,
+            Some((paper, (0xee, 0xee, 0xee))),
+        )
+        .unwrap();
+        assert_eq!(deep.background, Color::Reset);
+        assert_eq!(deep.syntax, flat.syntax);
+        let Color::Rgb(r, g, b) = deep.surface else {
+            panic!("expected rgb");
+        };
+        assert!(r > 0x10 && r < 0x30 && r == g && g == b);
+        let Color::Rgb(r, g, b) = deep.diff_added_bg else {
             panic!("expected rgb");
         };
         assert!(g > r && g > b && g < 0x50);

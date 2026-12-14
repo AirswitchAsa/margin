@@ -21,7 +21,13 @@ pub enum RowKind {
     Addition,
     Deletion,
     HunkHeader,
-    Fold { len: u32 },
+    Fold {
+        len: u32,
+    },
+    /// A review comment shown between code lines; `text` holds its id.
+    Comment,
+    /// The comment being written.
+    Draft,
 }
 
 /// A logical position in source, independent of how rows are rendered.
@@ -56,7 +62,9 @@ impl Row {
                 Some(line) => (Side::New, line),
                 None => (Side::Old, self.old?),
             },
-            RowKind::HunkHeader | RowKind::Fold { .. } => return None,
+            RowKind::HunkHeader | RowKind::Fold { .. } | RowKind::Comment | RowKind::Draft => {
+                return None;
+            }
         };
         Some(Pos { side, line })
     }

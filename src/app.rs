@@ -6,17 +6,17 @@ use crate::editor::{self, EditorCommand};
 use crate::git::{ChangedFile, Repo, Scope, ScopeSpec, diff, files};
 use crate::review::anchor::{self, NewAnchor};
 use crate::review::{self, Comment, Resolution, Session, Side, Store, UiState};
-use crate::tui::comment_editor::{self, EditTarget, EditorState, TextArea};
+use crate::tui::comment_editor::{EditTarget, EditorState, TextArea};
 use crate::tui::comments::{self, CommentsState};
 use crate::tui::files::{self as files_panel, FilesState};
 use crate::tui::layout::{self, Focus, Layout, Panels};
 use crate::tui::text;
 use crate::tui::theme::Theme;
-use crate::tui::viewer::{self, Marker, Reveal, ViewerState};
+use crate::tui::viewer::{self, Draft, Marker, Place, Reveal, Tab, ViewerState};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
@@ -224,6 +224,8 @@ pub struct App {
     pub size: Rect,
     pub quit: bool,
     pub dirty: bool,
+    /// Last known pointer position, for hover highlights.
+    pub hover: Option<(u16, u16)>,
     source_default: bool,
     loader: Loader,
     scan_seq: u64,
@@ -259,10 +261,14 @@ impl App {
                 collapsed: ui.collapsed_dirs.iter().cloned().collect(),
                 ..FilesState::default()
             },
-            viewer: ViewerState::new(
-                ui.wrap_lines.unwrap_or(config.ui.wrap_lines),
-                config.diff.intraline_highlighting,
-            ),
+            viewer: ViewerState {
+                split: ui.split.unwrap_or(config.diff.split),
+                inline: config.ui.inline_comments,
+                ..ViewerState::new(
+                    ui.wrap.unwrap_or(config.ui.wrap_lines),
+                    config.diff.intraline_highlighting,
+                )
+            },
             panel: CommentsState {
                 show_resolved: ui.show_resolved,
                 ..CommentsState::default()
@@ -278,6 +284,7 @@ impl App {
             size: Rect::new(0, 0, 120, 40),
             quit: false,
             dirty: true,
+            hover: None,
             source_default: source,
             loader,
             scan_seq: 0,
@@ -385,6 +392,8 @@ impl App {
             Ok(state) => {
                 self.comments = review::session_comments(&state, &self.session.id);
                 self.rebuild_files();
+                self.viewer.markers = self.markers();
+                self.viewer.refresh_rows();
                 let visible = self.panel.visible(&self.comments);
                 if self.panel.selected_index(&visible).is_none() {
                     self.panel.selected = None;
@@ -488,12 +497,9 @@ impl App {
         if intent.is_none() && self.viewer.data.as_deref() == Some(&*data) {
             return;
         }
-        let previous = (
-            self.viewer.cursor_pos(),
-            self.viewer.cursor.saturating_sub(self.viewer.top),
-        );
         let has_diff = data.has_diff();
         self.viewer.data = Some(data);
+        self.viewer.markers = self.markers();
         match intent {
             Some(intent) => {
                 self.viewer.expanded.clear();
@@ -508,12 +514,12 @@ impl App {
                 if !has_diff {
                     self.viewer.mode = ViewMode::Source;
                 }
-                self.viewer.rebuild_rows();
-                if let (Some(pos), offset) = previous {
-                    self.viewer.goto(pos, Reveal::None);
-                    self.viewer.top = self.viewer.cursor.saturating_sub(offset);
-                }
+                self.viewer.refresh_rows();
             }
+        }
+        if let Some(row) = self.viewer.draft_row() {
+            self.viewer.cursor = row;
+            self.viewer.reveal = Reveal::Nearest;
         }
     }
 
@@ -588,8 +594,7 @@ impl App {
         let entry = self.entry_for(path);
         self.viewer.entry = Some(entry.clone());
         self.viewer.data = None;
-        self.viewer.rows.clear();
-        self.viewer.selection = None;
+        self.viewer.clear_rows();
         self.viewer.loading = true;
         self.pending_open = Some(OpenIntent { target, mode });
         self.request_file(entry);
@@ -622,67 +627,49 @@ impl App {
         )
     }
 
-    /// Area of the comment editor, carved from the bottom of the viewer.
-    pub fn editor_area(&self, layout: &Layout) -> Option<Rect> {
-        if !matches!(self.modal, Modal::Editor(_)) {
-            return None;
-        }
-        let column = layout.viewer.unwrap_or(layout.body);
-        let height = comment_editor::height(column.height);
-        Some(Rect::new(
-            column.x,
-            column.y + column.height.saturating_sub(height),
-            column.width,
-            height.min(column.height),
-        ))
-    }
-
-    /// Viewer area, excluding the comment editor while it is open.
-    pub fn viewer_area(&self, layout: &Layout) -> Option<Rect> {
-        let mut area = layout.viewer?;
-        if let Some(editor) = self.editor_area(layout) {
-            area.height = area.height.saturating_sub(editor.height);
-        }
-        Some(area)
-    }
-
+    /// Comments that belong to the file in the viewer.
     pub fn markers(&self) -> Vec<Marker> {
         let Some(data) = &self.viewer.data else {
             return Vec::new();
         };
         self.comments
             .iter()
-            .filter(|c| c.is_open() || self.panel.show_resolved)
             .filter_map(|comment| {
-                let anchor = comment.anchor.as_ref()?;
-                let range = anchor.current?;
-                (comment.path == data.path_on(anchor.side)).then(|| Marker {
+                let place = match &comment.anchor {
+                    None if comment.path == data.path => None,
+                    None => return None,
+                    Some(anchor) if comment.path == data.path_on(anchor.side) => {
+                        Some((anchor.side, anchor.current?))
+                    }
+                    Some(_) => return None,
+                };
+                Some(Marker {
                     id: comment.id.clone(),
-                    side: anchor.side,
-                    range,
+                    place,
                     resolved: !comment.is_open(),
-                    selected: self.panel.selected.as_deref() == Some(&comment.id),
-                    preview: comment.body.lines().next().unwrap_or_default().to_owned(),
+                    body: comment.body.clone(),
                 })
             })
             .collect()
     }
 
-    fn inline_extras(&self) -> HashMap<usize, usize> {
-        let mut extras = HashMap::new();
-        if self.config.ui.inline_comments {
-            for marker in self.markers() {
-                let row = self
-                    .viewer
-                    .rows
-                    .iter()
-                    .position(|row| row.line_on(marker.side) == Some(marker.range.end_line));
-                if let Some(row) = row {
-                    *extras.entry(row).or_default() += 1;
-                }
-            }
-        }
-        extras
+    fn metrics(&self) -> Option<viewer::Metrics> {
+        let area = self.layout().viewer?;
+        Some(viewer::metrics(
+            &self.viewer,
+            area,
+            self.config.ui.line_numbers,
+        ))
+    }
+
+    /// Whether the diff can be shown side by side in `area`.
+    fn split_fits(&self, area: Rect) -> bool {
+        area.width >= viewer::MIN_SPLIT_WIDTH
+            && self
+                .viewer
+                .data
+                .as_ref()
+                .is_some_and(|data| data.old.is_some() && data.new.is_some())
     }
 
     /// Settles scroll positions for the given terminal size before drawing.
@@ -701,19 +688,23 @@ impl App {
             let height = area.height.saturating_sub(comments::HEADER_ROWS) as usize;
             comments::clamp(&mut self.panel, &lines, selected, height);
         }
-        if let Some(area) = self.viewer_area(&layout) {
+        if let Some(area) = layout.viewer {
+            let split =
+                self.viewer.split && self.viewer.mode == ViewMode::Diff && self.split_fits(area);
+            self.viewer.set_split_active(split);
             let metrics = viewer::metrics(&self.viewer, area, self.config.ui.line_numbers);
-            let extras = self.inline_extras();
-            self.viewer
-                .clamp(metrics.body.height as usize, metrics.code_width, &|row| {
-                    extras.get(&row).copied().unwrap_or(0)
-                });
+            if let (Modal::Editor(editor), Some(draft)) = (&self.modal, &mut self.viewer.draft) {
+                let lines = editor.text.visual(metrics.text_width()).0.len();
+                draft.height = lines.clamp(1, viewer::MAX_DRAFT_ROWS);
+                self.viewer.reveal = Reveal::Nearest;
+            }
+            self.viewer.clamp(&metrics);
         }
     }
 
     fn viewer_height(&self) -> usize {
-        let layout = self.layout();
-        self.viewer_area(&layout)
+        self.layout()
+            .viewer
             .map_or(20, |a| {
                 a.height.saturating_sub(viewer::HEADER_ROWS) as usize
             })
@@ -879,11 +870,7 @@ impl App {
 
     fn cancel(&mut self) {
         match self.focus {
-            Focus::Viewer | Focus::Files => {
-                if self.viewer.selection.take().is_none() {
-                    self.viewer.search = None;
-                }
-            }
+            Focus::Viewer | Focus::Files => self.viewer.selection = None,
             Focus::Comments => self.panel.filter.clear(),
         }
     }
@@ -985,15 +972,19 @@ impl App {
             }
             Action::Top => self.viewer.move_cursor(isize::MIN),
             Action::Bottom => self.viewer.move_cursor(isize::MAX),
-            Action::ScrollLeft => self.viewer.hscroll = self.viewer.hscroll.saturating_sub(8),
-            Action::ScrollRight if !self.viewer.wrap => self.viewer.hscroll += 8,
+            Action::ScrollLeft => {
+                if !self.viewer.switch_pane(Side::Old) {
+                    self.viewer.hscroll = self.viewer.hscroll.saturating_sub(8);
+                }
+            }
+            Action::ScrollRight => {
+                if !self.viewer.switch_pane(Side::New) && !self.viewer.wrap {
+                    self.viewer.hscroll += 8;
+                }
+            }
             Action::NextHunk | Action::PreviousHunk => {
                 let forward = action == Action::NextHunk;
-                if self.viewer.search.is_some() {
-                    if !self.viewer.step_match(forward) {
-                        self.info("No matches");
-                    }
-                } else if !self.viewer.step_hunk(forward) {
+                if !self.viewer.step_hunk(forward) {
                     self.info(if forward {
                         "No more changes below"
                     } else {
@@ -1019,60 +1010,178 @@ impl App {
                     ViewMode::Source if has_diff => self.viewer.set_mode(ViewMode::Diff),
                     ViewMode::Source => self.info("This file has no changes in the review scope"),
                 }
-                self.ui_changed();
             }
+            Action::ToggleSplit => self.set_split(!self.viewer.split),
             Action::ExpandContext => {
-                if !self.viewer.expand_context() {
-                    self.info("No folded context here");
+                if self.viewer.comment_at_cursor().is_some() {
+                    self.toggle_comments_at_cursor();
+                } else if !self.viewer.expand_context() {
+                    self.info("No folded lines here");
                 }
+            }
+            Action::ToggleComment => self.toggle_comments_at_cursor(),
+            Action::ToggleAllComments => {
+                let expand = !self
+                    .viewer
+                    .markers
+                    .iter()
+                    .any(|marker| self.viewer.is_expanded(marker));
+                let ids: Vec<String> = self.viewer.markers.iter().map(|m| m.id.clone()).collect();
+                if ids.is_empty() {
+                    self.info("No comments in this file");
+                }
+                for id in ids {
+                    self.viewer.set_expanded(&id, expand);
+                }
+                self.viewer.reveal = Reveal::Nearest;
+            }
+            Action::ToggleResolution | Action::Delete => {
+                let id = self.comments_at_cursor().into_iter().next();
+                let comment = id.and_then(|id| self.comments.iter().find(|c| c.id == id).cloned());
+                match (comment, action) {
+                    (None, _) => self.info("No comment on this line"),
+                    (Some(comment), Action::Delete) => {
+                        self.modal = Modal::ConfirmDelete { id: comment.id }
+                    }
+                    (Some(comment), _) => self.toggle_resolution(&comment),
+                }
+                return;
             }
             Action::ToggleWrap => {
                 self.viewer.wrap = !self.viewer.wrap;
                 self.viewer.hscroll = 0;
                 self.viewer.reveal = Reveal::Nearest;
-                self.ui_changed();
             }
             _ => return,
         }
-        self.announce_comment_under_cursor();
+        self.follow_comment_under_cursor();
         self.ui_changed();
     }
 
-    fn comments_at_cursor(&self) -> Vec<Marker> {
+    fn set_split(&mut self, split: bool) {
+        self.viewer.split = split;
+        if split {
+            if self.viewer.mode == ViewMode::Source
+                && self.viewer.data.as_ref().is_some_and(|d| d.has_diff())
+            {
+                self.viewer.set_mode(ViewMode::Diff);
+            }
+            if self
+                .layout()
+                .viewer
+                .is_some_and(|area| !self.split_fits(area))
+            {
+                self.info(
+                    "Side by side needs a modified file and a wider viewer; hide a panel to make room",
+                );
+            }
+        }
+        self.viewer.reveal = Reveal::Nearest;
+        self.ui_changed();
+    }
+
+    /// Ids of the comment under the cursor, or of those on the cursor line.
+    fn comments_at_cursor(&self) -> Vec<String> {
+        if let Some(id) = self.viewer.comment_at_cursor() {
+            return vec![id.to_owned()];
+        }
         let Some(row) = self.viewer.rows.get(self.viewer.cursor) else {
             return Vec::new();
         };
-        let mut markers: Vec<Marker> = self
-            .markers()
-            .into_iter()
-            .filter(|m| m.covers(row))
+        let mut markers: Vec<&Marker> = self
+            .viewer
+            .markers
+            .iter()
+            .filter(|marker| marker.covers(row))
             .collect();
-        markers.sort_by_key(|m| !m.selected);
-        markers
+        markers.sort_by_key(|marker| self.panel.selected.as_deref() != Some(marker.id.as_str()));
+        markers.into_iter().map(|m| m.id.clone()).collect()
     }
 
-    fn announce_comment_under_cursor(&mut self) {
+    fn toggle_comments_at_cursor(&mut self) {
+        let ids = self.comments_at_cursor();
+        if ids.is_empty() {
+            return self.info("No comment on this line");
+        }
+        let expand = !ids.iter().any(|id| {
+            self.viewer
+                .marker(id)
+                .is_some_and(|marker| self.viewer.is_expanded(marker))
+        });
+        for id in ids {
+            self.viewer.set_expanded(&id, expand);
+        }
+        self.viewer.reveal = Reveal::Nearest;
+    }
+
+    /// Keeps the Comments panel on the comment the cursor is on.
+    fn follow_comment_under_cursor(&mut self) {
         if self.viewer.selection.is_some() {
             return;
         }
-        if let Some(marker) = self.comments_at_cursor().first() {
-            let preview = text::label(&marker.preview);
-            self.info(format!("{}: {preview}", marker.id));
+        if let Some(id) = self.viewer.comment_at_cursor() {
+            self.panel.selected = Some(id.to_owned());
+            self.panel.reveal = true;
+        } else if !self.viewer.inline {
+            let ids = self.comments_at_cursor();
+            if let Some(marker) = ids.first().and_then(|id| self.viewer.marker(id)) {
+                let preview = text::label(marker.body.lines().next().unwrap_or_default());
+                self.info(format!("{}: {preview}", marker.id));
+            }
         }
     }
 
+    /// Opens the inline editor at `place` in the viewer.
+    fn open_draft(&mut self, place: Place, editor: EditorState) {
+        self.viewer.draft = Some(Draft { place, height: 1 });
+        self.viewer.selection = None;
+        self.viewer.refresh_rows();
+        if let Some(row) = self.viewer.draft_row() {
+            self.viewer.cursor = row;
+        }
+        self.viewer.reveal = Reveal::Nearest;
+        self.modal = Modal::Editor(editor);
+    }
+
+    /// Removes the inline editor and puts the cursor back on its target.
+    fn close_draft(&mut self) {
+        self.modal = Modal::None;
+        let Some(draft) = self.viewer.draft.take() else {
+            return;
+        };
+        self.viewer.refresh_rows();
+        match draft.place {
+            Place::Top => self.viewer.cursor = 0,
+            Place::After(pos) => self.viewer.goto(pos, Reveal::Nearest),
+            Place::Replace(id) => {
+                if let Some(row) = self.viewer.find_comment(&id) {
+                    self.viewer.cursor = row;
+                }
+            }
+        }
+        self.viewer.reveal = Reveal::Nearest;
+    }
+
     fn begin_comment(&mut self) {
-        if self.viewer.selection.is_none()
-            && let Some(marker) = self.comments_at_cursor().first()
-        {
-            let id = marker.id.clone();
-            return self.begin_edit(&id);
+        if self.viewer.selection.is_none() {
+            let existing = match self.viewer.inline {
+                true => self.viewer.comment_at_cursor().map(str::to_owned),
+                false => self.comments_at_cursor().into_iter().next(),
+            };
+            if let Some(id) = existing {
+                return self.begin_edit(&id);
+            }
         }
         let Some(data) = self.viewer.data.clone().filter(|d| d.note.is_none()) else {
             return self.warn("Nothing here to comment on; use a file comment instead");
         };
         let (low, high) = self.viewer.selection_bounds();
-        match selection::resolve(&self.viewer.rows, low, high) {
+        let resolved = if self.viewer.split_active {
+            selection::resolve_on(&self.viewer.rows, low, high, self.viewer.active_side())
+        } else {
+            selection::resolve(&self.viewer.rows, low, high)
+        };
+        match resolved {
             Ok((side, range)) => {
                 let path = data.path_on(side).to_owned();
                 let removed = if side == Side::Old && data.new.is_some() {
@@ -1080,45 +1189,65 @@ impl App {
                 } else {
                     ""
                 };
-                self.viewer.reveal = Reveal::Nearest;
-                self.modal = Modal::Editor(EditorState {
-                    title: format!("Comment on {path}:{}{removed}", range.label()),
-                    target: EditTarget::Range { path, side, range },
-                    text: TextArea::default(),
+                let place = Place::After(Pos {
+                    side,
+                    line: range.end_line,
                 });
+                self.open_draft(
+                    place,
+                    EditorState {
+                        title: format!("Comment on {path}:{}{removed}", range.label()),
+                        target: EditTarget::Range { path, side, range },
+                        text: TextArea::default(),
+                    },
+                );
             }
             Err(message) => self.warn(message),
         }
     }
 
     fn begin_file_comment(&mut self, path: &str) {
-        self.modal = Modal::Editor(EditorState {
-            title: format!("Comment on file {path}"),
-            target: EditTarget::File {
-                path: path.to_owned(),
+        self.open_draft(
+            Place::Top,
+            EditorState {
+                title: format!("Comment on file {path}"),
+                target: EditTarget::File {
+                    path: path.to_owned(),
+                },
+                text: TextArea::default(),
             },
-            text: TextArea::default(),
-        });
+        );
     }
 
     fn begin_edit(&mut self, id: &str) {
-        let Some(comment) = self.comments.iter().find(|c| c.id == id) else {
+        let Some(comment) = self.comments.iter().find(|c| c.id == id).cloned() else {
             return;
         };
-        self.modal = Modal::Editor(EditorState {
-            title: format!("Edit {} · {}", comment.id, comment.location()),
-            target: EditTarget::Existing { id: id.to_owned() },
-            text: TextArea::new(&comment.body),
-        });
+        if self.viewer.find_comment(id).is_none() {
+            self.select_comment(&comment);
+        }
+        self.open_draft(
+            Place::Replace(comment.id.clone()),
+            EditorState {
+                title: format!("Edit {} · {}", comment.id, comment.location()),
+                target: EditTarget::Existing { id: id.to_owned() },
+                text: TextArea::new(&comment.body),
+            },
+        );
     }
 
     fn editor_action(&mut self, action: Action) {
         match action {
             Action::Cancel => {
-                self.modal = Modal::None;
+                self.close_draft();
                 self.info("Draft discarded");
             }
             Action::Submit => self.submit_comment(),
+            Action::Newline => {
+                if let Modal::Editor(editor) = &mut self.modal {
+                    editor.text.newline();
+                }
+            }
             _ => {}
         }
     }
@@ -1159,7 +1288,7 @@ impl App {
             }
         };
         if let Some(comment) = self.persist(result) {
-            self.modal = Modal::None;
+            self.close_draft();
             self.viewer.selection = None;
             self.panel.selected = Some(comment.id.clone());
             self.panel.reveal = true;
@@ -1335,15 +1464,17 @@ impl App {
         }
     }
 
+    /// Enter steps through matches in a file, opens the chosen file, or
+    /// keeps the comment filter. Esc always leaves nothing behind.
     fn search_action(&mut self, action: Action) {
         let Modal::Search(search) = &self.modal else {
             return;
         };
-        let (target, origin) = (search.target, search.origin);
+        let target = search.target;
         match (action, target) {
             (Action::NextResult, Focus::Files) => self.files.move_by(1),
             (Action::PreviousResult, Focus::Files) => self.files.move_by(-1),
-            (Action::NextResult, Focus::Viewer) => {
+            (Action::Confirm | Action::NextResult, Focus::Viewer) => {
                 self.viewer.step_match(true);
             }
             (Action::PreviousResult, Focus::Viewer) => {
@@ -1359,18 +1490,6 @@ impl App {
                 if let Some(path) = chosen {
                     self.reveal_in_files(&path);
                     self.open_file(&path, None, None);
-                }
-            }
-            (Action::Confirm, Focus::Viewer) => {
-                let found = self.viewer.search.as_ref().map(|s| s.matches.len());
-                self.modal = Modal::None;
-                match found {
-                    Some(0) => {
-                        self.viewer.search = None;
-                        self.info("No matches");
-                    }
-                    Some(count) => self.info(format!("{count} matches")),
-                    None => {}
                 }
             }
             (Action::Confirm, Focus::Comments) => {
@@ -1396,11 +1515,7 @@ impl App {
                             self.files.select_path(&path);
                         }
                     }
-                    Focus::Viewer => {
-                        self.viewer.search = None;
-                        self.viewer.cursor = origin.0;
-                        self.viewer.top = origin.1;
-                    }
+                    Focus::Viewer => self.viewer.search = None,
                     Focus::Comments => self.panel.filter.clear(),
                 }
             }
@@ -1532,6 +1647,14 @@ impl App {
         if !matches!(self.modal, Modal::None) {
             return;
         }
+        if event.kind == MouseEventKind::Moved {
+            // Only themes with a hover colour have anything to redraw.
+            if self.hover != Some((x, y)) && self.theme.hover != ratatui::style::Color::Reset {
+                self.dirty = true;
+            }
+            self.hover = Some((x, y));
+            return;
+        }
         let was_dirty = std::mem::replace(&mut self.dirty, true);
         let in_body = y >= layout.body.y && y < layout.body.y + layout.body.height;
         match event.kind {
@@ -1558,7 +1681,7 @@ impl App {
                     self.click_files(area, x, y);
                 } else if let Some(area) = inside(layout.comments) {
                     self.click_comments(area, y);
-                } else if let Some(area) = inside(self.viewer_area(&layout)) {
+                } else if let Some(area) = inside(layout.viewer) {
                     self.click_viewer(area, x, y);
                 }
             }
@@ -1579,8 +1702,8 @@ impl App {
                     self.ui_changed();
                 }
                 Some(Drag::Select(origin)) => {
-                    if let Some(area) = self.viewer_area(&layout)
-                        && let Some(row) = self.viewer_row_at(area, y)
+                    if let Some(area) = layout.viewer
+                        && let Some(row) = self.viewer_row_at(area, x, y)
                     {
                         self.viewer.cursor = row;
                         self.viewer.selection = (row != origin).then_some(origin);
@@ -1591,7 +1714,7 @@ impl App {
             },
             MouseEventKind::Up(MouseButton::Left) => self.drag = None,
             _ => {
-                // Pointer motion and other buttons change nothing on screen.
+                // Other buttons change nothing on screen.
                 self.dirty = was_dirty;
                 return;
             }
@@ -1632,51 +1755,63 @@ impl App {
         }
     }
 
-    fn viewer_row_at(&self, area: Rect, y: u16) -> Option<usize> {
+    fn viewer_row_at(&self, area: Rect, x: u16, y: u16) -> Option<usize> {
         let metrics = viewer::metrics(&self.viewer, area, self.config.ui.line_numbers);
-        let extras = self.inline_extras();
         let y = y.clamp(
             metrics.body.y,
             metrics.body.y + metrics.body.height.saturating_sub(1),
         );
-        self.viewer
-            .row_at(&metrics, y, &|row| extras.get(&row).copied().unwrap_or(0))
+        self.viewer.row_at(&metrics, x, y)
     }
 
     fn click_viewer(&mut self, area: Rect, x: u16, y: u16) {
         self.set_focus(Focus::Viewer);
         self.viewer.reveal = Reveal::None;
         if y == area.y {
-            if let Some(mode) = viewer::tab_at(area, x)
-                && mode != self.viewer.mode
-            {
-                self.viewer_action(Action::ToggleSource);
+            let has_diff = self.viewer.data.as_ref().is_some_and(|d| d.has_diff());
+            match viewer::tab_at(area, x) {
+                Some(Tab::File) => self.viewer.set_mode(ViewMode::Source),
+                Some(_) if !has_diff => {
+                    self.info("This file has no changes in the review scope");
+                }
+                Some(Tab::Diff) => {
+                    self.viewer.set_mode(ViewMode::Diff);
+                    self.set_split(false);
+                }
+                Some(Tab::Split) => self.set_split(true),
+                None => {}
             }
+            self.ui_changed();
             return;
         }
         if y < area.y + viewer::HEADER_ROWS || self.viewer.rows.is_empty() {
             return;
         }
-        let Some(row) = self.viewer_row_at(area, y) else {
+        let Some(row) = self.viewer_row_at(area, x, y) else {
             return;
         };
         self.viewer.cursor = row;
         self.viewer.selection = None;
-        self.drag = Some(Drag::Select(row));
-        let metrics = viewer::metrics(&self.viewer, area, self.config.ui.line_numbers);
-        let on_marker = x + 1 >= metrics.marker_x;
-        match self.comments_at_cursor().first() {
-            Some(marker) if on_marker => {
-                self.panel.selected = Some(marker.id.clone());
-                self.panel.reveal = true;
-                self.announce_comment_under_cursor();
+        if let Some(metrics) = self.metrics()
+            && metrics.split
+        {
+            self.viewer.side = if x < metrics.body.x + metrics.pane_width {
+                Side::Old
+            } else {
+                Side::New
+            };
+        }
+        match self.viewer.rows[row].kind {
+            document::RowKind::Fold { .. } => {
+                self.viewer.expand_context();
             }
-            Some(_) => self.announce_comment_under_cursor(),
-            None => {}
+            document::RowKind::Comment => {
+                self.toggle_comments_at_cursor();
+                self.viewer.reveal = Reveal::None;
+            }
+            _ => self.drag = Some(Drag::Select(row)),
         }
-        if matches!(self.viewer.rows[row].kind, document::RowKind::Fold { .. }) {
-            self.viewer.expand_context();
-        }
+        self.follow_comment_under_cursor();
         self.ui_changed();
     }
 
@@ -1715,7 +1850,8 @@ impl App {
             comment_panel_width: self.comments_width,
             collapsed_dirs: self.files.collapsed.iter().cloned().collect(),
             show_resolved: self.panel.show_resolved,
-            wrap_lines: Some(self.viewer.wrap),
+            wrap: (self.viewer.wrap != self.config.ui.wrap_lines).then_some(self.viewer.wrap),
+            split: (self.viewer.split != self.config.diff.split).then_some(self.viewer.split),
         }
     }
 

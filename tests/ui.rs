@@ -39,6 +39,20 @@ fn position(rows: &[String], needle: &str) -> (u16, u16) {
     (row[..byte].chars().count() as u16, y as u16)
 }
 
+/// Text of the Comments panel on each screen row.
+fn panel_has(rows: &[String], needle: &str) -> bool {
+    rows.iter()
+        .filter_map(|row| row.rsplit_once('│'))
+        .any(|(_, panel)| panel.contains(needle))
+}
+
+/// Text left of the Comments panel on each screen row.
+fn viewer_has(rows: &[String], needle: &str) -> bool {
+    rows.iter()
+        .filter_map(|row| row.rsplit_once('│'))
+        .any(|(rest, _)| rest.contains(needle))
+}
+
 fn cursor(app: &App) -> Pos {
     app.viewer.cursor_pos().expect("cursor on a source line")
 }
@@ -60,7 +74,7 @@ fn renders_three_panels_with_header_and_footer() {
     assert!(rows[1].chars().all(|c| c == '─'));
     let titles = &rows[2];
     assert!(titles.contains("Changes  All"));
-    assert!(titles.contains("src/cache.rs") && titles.contains("Diff  Source"));
+    assert!(titles.contains("src/cache.rs") && titles.contains("Diff  Split  File"));
     assert!(titles.contains("Comments") && titles.ends_with("0 open"));
     assert_eq!(titles.matches('│').count(), 2);
     assert!(
@@ -78,7 +92,10 @@ fn renders_three_panels_with_header_and_footer() {
     assert!(has(&rows, "⋯ 3 unchanged lines"));
     assert!(has(&rows, "No comments yet"));
     let footer = rows.last().unwrap();
-    assert!(footer.starts_with(" tab Focus  c Comment"));
+    assert!(footer.starts_with("  c  Comment   v  Select"));
+    assert!(footer.contains("?  Help   q  Quit"));
+    let footer = screen(&mut app, 160, 30).pop().unwrap();
+    assert!(footer.contains("e  Editor   E  Open folder"));
     assert!(footer.ends_with("All saved"));
 }
 
@@ -99,12 +116,12 @@ fn focus_moves_between_panels_and_is_visible() {
     assert_eq!(app.focus, Focus::Comments);
     assert_eq!(title_color(&mut app, "Comments"), Color::Cyan);
     assert_ne!(title_color(&mut app, "src/cache.rs"), Color::Cyan);
-    assert!(wide(&mut app).last().unwrap().contains("enter Jump"));
+    assert!(wide(&mut app).last().unwrap().contains("enter  Jump"));
 
     press(&mut app, &["tab"]);
     assert_eq!(app.focus, Focus::Files);
     assert_eq!(title_color(&mut app, "Changes"), Color::Cyan);
-    assert!(wide(&mut app).last().unwrap().contains("enter Open"));
+    assert!(wide(&mut app).last().unwrap().contains("enter  Open"));
     press(&mut app, &["shift+tab", "shift+tab"]);
     assert_eq!(app.focus, Focus::Viewer);
     press(&mut app, &["3"]);
@@ -164,10 +181,17 @@ fn comments_are_created_on_lines_ranges_and_files() {
     assert!(matches!(app.modal, Modal::Editor(_)));
     let rows = wide(&mut app);
     assert!(has(&rows, "Comment on src/cache.rs:5"));
-    assert!(rows.last().unwrap().contains("ctrl+s Submit  esc Cancel"));
+    assert!(
+        rows.last()
+            .unwrap()
+            .contains("enter  Save   alt+enter  New line   esc  Discard")
+    );
+    let (_, target) = position(&rows, "self.lookup(key)");
+    let (_, editor) = position(&rows[4..], "Comment on src/cache.rs:5");
+    assert_eq!(editor + 4, target + 1, "the editor opens below its line");
     assert!(rows.last().unwrap().ends_with("Unsaved draft"));
     type_text(&mut app, "Why the fallback?\nq e 123");
-    press(&mut app, &["ctrl+s"]);
+    press(&mut app, &["enter"]);
     assert!(matches!(app.modal, Modal::None));
     assert_eq!(app.comments.len(), 1);
     let first = &app.comments[0];
@@ -184,7 +208,7 @@ fn comments_are_created_on_lines_ranges_and_files() {
     assert_eq!(cursor(&app), new_line(5));
 
     press(&mut app, &["v", "j"]);
-    assert!(has(&wide(&mut app), "Selecting 2 rows"));
+    assert!(has(&wide(&mut app), "Selecting 2 lines"));
     comment(&mut app, "Range feedback");
     assert_eq!(app.comments.len(), 2);
     assert!(app.viewer.selection.is_none());
@@ -312,11 +336,109 @@ fn comment_markers_show_in_the_gutter() {
     press(&mut app, &["s"]);
     let rows = wide(&mut app);
     assert!(before_comments(find(&rows, "self.lookup(key)")).ends_with('●'));
+}
+
+#[test]
+fn comments_are_shown_inline_and_fold() {
+    let fixture = Fixture::with_changes();
+    let mut app = fixture.app();
+    press(&mut app, &["j"]);
+    comment(&mut app, "First thought\nwith a second line");
+    let rows = wide(&mut app);
+    let (_, code) = position(&rows, "self.lookup(key)");
+    let (_, block) = position(&rows, "▾ c_01  line 5");
+    assert_eq!(block, code + 1, "the comment sits below its line");
+    assert!(viewer_has(&rows, "First thought") && viewer_has(&rows, "with a second line"));
+
+    press(&mut app, &["z"]);
+    let rows = wide(&mut app);
+    assert!(viewer_has(&rows, "▸ c_01  First thought"));
+    assert!(!viewer_has(&rows, "with a second line"));
+    press(&mut app, &["j"]);
+    assert_eq!(app.viewer.comment_at_cursor(), Some("c_01"));
+    assert!(wide(&mut app).last().unwrap().contains("enter  Fold"));
+    press(&mut app, &["enter"]);
+    assert!(viewer_has(&wide(&mut app), "with a second line"));
+
+    press(&mut app, &["x"]);
+    assert!(!app.comments[0].is_open());
+    let rows = wide(&mut app);
+    assert!(viewer_has(&rows, "▸ c_01  resolved  First thought"));
+    assert!(!viewer_has(&rows, "with a second line"));
+    press(&mut app, &["shift+z"]);
+    assert!(viewer_has(&wide(&mut app), "with a second line"));
+    press(&mut app, &["shift+z"]);
+    assert!(!viewer_has(&wide(&mut app), "with a second line"));
+
+    press(&mut app, &["c"]);
+    type_text(&mut app, "!");
+    press(&mut app, &["enter"]);
+    assert_eq!(app.comments[0].body, "First thought\nwith a second line!");
+    assert_eq!(app.viewer.comment_at_cursor(), Some("c_01"));
+    press(&mut app, &["d", "y"]);
+    assert!(app.comments.is_empty());
+    assert_eq!(cursor(&app), new_line(5));
 
     let mut config = Config::default();
-    config.ui.inline_comments = true;
-    let mut inline = fixture.app_with(config, None, false);
-    assert!(has(&wide(&mut inline), "↳ c_01 Range"));
+    config.ui.inline_comments = false;
+    let mut plain = fixture.app_with(config, None, false);
+    press(&mut plain, &["j"]);
+    comment(&mut plain, "Only in the panel");
+    let rows = wide(&mut plain);
+    assert!(!viewer_has(&rows, "c_01") && has(&rows, "Only in the panel"));
+    press(&mut plain, &["j"]);
+    assert_eq!(cursor(&plain), new_line(6));
+}
+
+#[test]
+fn diffs_can_be_read_side_by_side() {
+    let fixture = Fixture::with_changes();
+    let mut app = fixture.app();
+    press(&mut app, &["]", "t"]);
+    let rows = wide(&mut app);
+    let pair = find(&rows, "fetch(key)");
+    assert!(
+        pair.contains("5 -         fetch(key)") && pair.contains("5 +         self.lookup(key)")
+    );
+    let context = find(&rows, "impl Cache {");
+    assert_eq!(context.matches("impl Cache {").count(), 2);
+    assert!(find(&rows, ".unwrap_or_else").contains("6 +"));
+
+    assert_eq!(
+        cursor(&app),
+        Pos {
+            side: Side::Old,
+            line: 5
+        }
+    );
+    press(&mut app, &["l"]);
+    assert_eq!(cursor(&app), new_line(5));
+    press(&mut app, &["k", "v", "j", "j"]);
+    assert!(has(&wide(&mut app), "Selecting 3 lines"));
+    comment(&mut app, "New side only");
+    let anchor = app.comments[0].anchor.as_ref().unwrap();
+    assert_eq!(
+        (anchor.side, anchor.current),
+        (Side::New, Some(LineRange::new(4, 6)))
+    );
+    press(&mut app, &["k", "h"]);
+    comment(&mut app, "Old side");
+    assert_eq!(app.comments.len(), 2);
+    let old = app.comments.iter().find(|c| c.body == "Old side").unwrap();
+    assert_eq!(old.anchor.as_ref().unwrap().side, Side::Old);
+    assert!(app.ui_state().split == Some(true));
+
+    let rows = screen(&mut app, 56, 24);
+    assert!(!find(&rows, "self.lookup(key)").contains("fetch(key)"));
+    press(&mut app, &["t"]);
+    assert!(!find(&wide(&mut app), "self.lookup(key)").contains("fetch(key)"));
+    press(&mut app, &["1", "j", "2", "t"]);
+    assert!(
+        wide(&mut app)
+            .last()
+            .unwrap()
+            .contains("Side by side needs a modified file")
+    );
 }
 
 #[test]
@@ -429,10 +551,10 @@ fn narrow_terminals_prioritize_the_viewer() {
     assert!(has(&rows, "self.lookup(key)"));
     let rows = screen(&mut app, 50, 24);
     assert!(!rows[2].contains("Changes") && !rows[2].contains("Comments"));
-    assert!(rows[2].contains("Diff  Source"));
+    assert!(rows[2].contains("Diff  Split  File"));
     press(&mut app, &["3"]);
     let rows = screen(&mut app, 50, 24);
-    assert!(rows[2].contains("Comments") && !rows[2].contains("Diff  Source"));
+    assert!(rows[2].contains("Comments") && !rows[2].contains("Diff  Split"));
     let rows = screen(&mut app, 110, 28);
     assert!(rows[2].contains("Changes") && rows[2].contains("Comments"));
     assert_eq!(screen(&mut app, 12, 3)[0], "Terminal too");
@@ -462,9 +584,7 @@ fn wrapping_long_lines_keeps_anchors_correct() {
     let long = format!("let text = \"{}\";\nlet after = 1;\n", "word ".repeat(40));
     fixture.write("long.rs", &long);
     let mut app = fixture.app();
-    assert!(!has(&wide(&mut app), "let after") || app.viewer.rows.len() == 3);
-    press(&mut app, &["w"]);
-    assert!(app.viewer.wrap);
+    assert!(app.viewer.wrap, "long lines wrap unless told otherwise");
     let rows = wide(&mut app);
     let (_, first) = position(&rows, "let text");
     let (_, after) = position(&rows, "let after");
@@ -501,7 +621,7 @@ fn keybindings_can_be_overridden() {
             .trim_start()
             .starts_with('n')
     );
-    assert!(find(&rows, "Toggle Diff / Source").contains("unbound"));
+    assert!(find(&rows, "Switch between the changes and the whole file").contains("unbound"));
     assert!(find(&rows, "Quit").contains("ctrl+q"));
     press(&mut app, &["esc", "ctrl+q"]);
     assert!(app.quit);
@@ -518,9 +638,9 @@ fn text_input_suppresses_shortcuts() {
     assert_eq!(app.comments[0].body, "q 1 ? e [ ]");
     app.handle_paste("pasted");
     assert_eq!(app.comments.len(), 1);
-    press(&mut app, &["c"]);
+    press(&mut app, &["j", "c"]);
     app.handle_paste(" and\r\npasted\ttext");
-    press(&mut app, &["ctrl+s"]);
+    press(&mut app, &["enter"]);
     assert_eq!(app.comments[0].body, "q 1 ? e [ ] and\npasted    text");
     assert_eq!(app.comments[0].id, "c_01");
 }
@@ -531,23 +651,24 @@ fn comments_are_edited_resolved_and_deleted_from_the_panel() {
     let mut app = fixture.app();
     press(&mut app, &["j"]);
     comment(&mut app, "First");
-    press(&mut app, &["j"]);
+    press(&mut app, &["j", "j"]);
     comment(&mut app, "Second");
     press(&mut app, &["3", "k", "c"]);
     assert!(has(&wide(&mut app), "Edit c_01 · src/cache.rs:5"));
     type_text(&mut app, " (edited)");
-    press(&mut app, &["ctrl+s"]);
+    press(&mut app, &["enter"]);
     assert_eq!(app.comments[0].body, "First (edited)");
 
     press(&mut app, &["x"]);
     assert!(!app.comments[0].is_open());
     assert_eq!(app.panel.selected.as_deref(), Some("c_02"));
     let rows = wide(&mut app);
-    assert!(!has(&rows, "First (edited)"));
+    assert!(!panel_has(&rows, "First (edited)"));
+    assert!(viewer_has(&rows, "▸ c_01  resolved  First (edited)"));
     assert!(rows[0].ends_with("1 open"));
     press(&mut app, &["a"]);
     let rows = wide(&mut app);
-    assert!(has(&rows, "First (edited)") && has(&rows, "resolved"));
+    assert!(panel_has(&rows, "First (edited)") && panel_has(&rows, "resolved"));
     press(&mut app, &["k", "x"]);
     assert!(app.comments[0].is_open());
 
@@ -577,11 +698,13 @@ fn external_changes_to_review_state_appear_in_a_running_app() {
     assert!(!app.comments[0].is_open());
     let rows = wide(&mut app);
     assert!(rows[0].ends_with("0 open"));
-    assert!(!find(&rows, "self.lookup(key)").contains('●'));
+    assert!(viewer_has(&rows, "▸ c_01  resolved  Resolve me"));
+    assert!(panel_has(&rows, "No comments yet"));
     assert!(fixture.margin(&["reopen", "c_01"]).status.success());
     app.handle_msg(Msg::StateChanged);
     assert!(app.comments[0].is_open());
-    assert!(find(&wide(&mut app), "self.lookup(key)").contains('●'));
+    let rows = wide(&mut app);
+    assert!(viewer_has(&rows, "▾ c_01  line 5") && panel_has(&rows, "Resolve me"));
 }
 
 #[test]
@@ -590,7 +713,7 @@ fn refreshing_relocates_anchors_and_keeps_the_view() {
     let mut app = fixture.app();
     press(&mut app, &["j"]);
     comment(&mut app, "Stay with this line");
-    press(&mut app, &["j", "j", "j"]);
+    press(&mut app, &["j", "j", "j", "j"]);
     assert_eq!(cursor(&app), new_line(8));
 
     let current = fixture.read("src/cache.rs");
@@ -633,28 +756,30 @@ fn search_works_in_every_panel() {
     type_text(&mut app, "FETCH");
     assert!(wide(&mut app).last().unwrap().starts_with(" /FETCH"));
     press(&mut app, &["enter"]);
-    assert!(wide(&mut app).last().unwrap().contains("No matches"));
-    press(&mut app, &["g", "/"]);
+    assert!(wide(&mut app).last().unwrap().contains("no matches"));
+    press(&mut app, &["esc", "g", "/"]);
     type_text(&mut app, "fetch");
+    let removed = Pos {
+        side: Side::Old,
+        line: 5,
+    };
+    assert_eq!(cursor(&app), removed);
+    let footer = wide(&mut app).pop().unwrap();
+    assert!(footer.starts_with(" /fetch  1/2   enter  Next"), "{footer}");
     press(&mut app, &["enter"]);
-    assert_eq!(
-        cursor(&app),
-        Pos {
-            side: Side::Old,
-            line: 5
-        }
-    );
-    press(&mut app, &["n"]);
     assert_eq!(cursor(&app), new_line(6));
-    press(&mut app, &["shift+n"]);
-    assert_eq!(
-        cursor(&app),
-        Pos {
-            side: Side::Old,
-            line: 5
-        }
+    assert!(
+        matches!(app.modal, Modal::Search(_)),
+        "enter keeps searching"
     );
-    press(&mut app, &["esc", "j", "/"]);
+    press(&mut app, &["enter"]);
+    assert_eq!(cursor(&app), removed, "the search wraps around");
+    press(&mut app, &["up"]);
+    assert_eq!(cursor(&app), new_line(6));
+    press(&mut app, &["down", "esc"]);
+    assert!(matches!(app.modal, Modal::None) && app.viewer.search.is_none());
+    assert_eq!(cursor(&app), removed, "esc leaves the cursor on the match");
+    press(&mut app, &["j", "/"]);
     type_text(&mut app, "zzz");
     press(&mut app, &["esc"]);
     assert_eq!(cursor(&app), new_line(5));
@@ -675,10 +800,10 @@ fn search_works_in_every_panel() {
     type_text(&mut app, "lookup");
     press(&mut app, &["enter"]);
     let rows = wide(&mut app);
-    assert!(has(&rows, "Lookup concerns") && !has(&rows, "Readme wording"));
+    assert!(panel_has(&rows, "Lookup concerns") && !panel_has(&rows, "Readme wording"));
     assert!(rows[2].ends_with("/lookup"));
     press(&mut app, &["esc"]);
-    assert!(has(&wide(&mut app), "Readme wording"));
+    assert!(panel_has(&wide(&mut app), "Readme wording"));
 }
 
 #[test]
@@ -748,8 +873,8 @@ fn mouse_selects_scrolls_and_resizes() {
     assert_eq!(app.focus, Focus::Files);
     assert_eq!(app.viewer.path(), Some("src/client.rs"));
 
-    let (x, y) = position(&rows, "Clickable");
-    click(&mut app, x, y);
+    let (x, y) = position(&rows, "c_01 src/cache.rs:5");
+    click(&mut app, x, y + 1);
     assert_eq!(app.focus, Focus::Comments);
     assert_eq!(app.viewer.path(), Some("src/cache.rs"));
     assert_eq!(cursor(&app), new_line(5));
@@ -760,17 +885,23 @@ fn mouse_selects_scrolls_and_resizes() {
     assert_eq!(app.focus, Focus::Viewer);
     assert_eq!(cursor(&app), new_line(4));
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y + 2);
-    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x, y + 3);
-    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x, y + 3);
-    assert_eq!(
-        app.viewer.selection_bounds().1 - app.viewer.selection_bounds().0,
-        1
-    );
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x, y + 5);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x, y + 5);
+    assert!(has(&wide(&mut app), "Selecting 2 lines"));
     assert_eq!(cursor(&app), new_line(6));
     press(&mut app, &["esc"]);
 
-    let (x, y) = position(&rows, "Source");
+    let (x, y) = position(&rows, "▾ c_01");
     click(&mut app, x, y);
+    assert!(viewer_has(&wide(&mut app), "▸ c_01  Clickable"));
+    assert_eq!(app.panel.selected.as_deref(), Some("c_01"));
+    press(&mut app, &["j"]);
+
+    let (x, y) = position(&rows, " Split ");
+    click(&mut app, x + 1, y);
+    assert!(app.viewer.split && app.viewer.mode == ViewMode::Diff);
+    let (x, y) = position(&rows, " File ");
+    click(&mut app, x + 1, y);
     assert_eq!(app.viewer.mode, ViewMode::Source);
     let (x, y) = position(&rows, "All");
     click(&mut app, x, y);
@@ -910,7 +1041,7 @@ fn interface_state_is_restored_on_restart() {
     assert_eq!(restored.viewer.path(), Some("src/cache.rs"));
     assert_eq!(restored.viewer.mode, ViewMode::Source);
     assert_eq!(restored.viewer.cursor_pos(), Some(new_line(12)));
-    assert!(restored.viewer.wrap);
+    assert!(!restored.viewer.wrap);
     assert!(!restored.show_comments && restored.show_files);
 
     std::fs::write(fixture.path(".git/margin/ui-state.json"), "not json").unwrap();
@@ -939,7 +1070,9 @@ fn palette_themes_tint_diff_lines_and_fill_the_background() {
     let rows = wide(&mut app);
     let frame = buffer(&mut app, WIDE.0, WIDE.1);
     let theme = app.theme.clone();
-    assert_eq!(frame[(0, 0)].bg, theme.background);
+    assert_eq!(frame[(0, 0)].bg, theme.surface);
+    assert_eq!(frame[(0, WIDE.1 - 1)].bg, theme.surface);
+    assert_eq!(frame[(1, 6)].bg, theme.background);
     let (x, y) = position(&rows, "self.lookup(key)");
     assert_eq!(frame[(x, y)].bg, theme.diff_added_bg);
     let (x, y) = position(&rows, "fetch(key)");
@@ -954,7 +1087,7 @@ fn palette_themes_tint_diff_lines_and_fill_the_background() {
 }
 
 #[test]
-fn pointer_motion_does_not_request_a_redraw() {
+fn pointer_motion_redraws_only_when_the_theme_shows_hover() {
     let fixture = Fixture::with_changes();
     let mut app = fixture.app();
     app.dirty = false;
@@ -962,4 +1095,52 @@ fn pointer_motion_does_not_request_a_redraw() {
     assert!(!app.dirty);
     mouse(&mut app, MouseEventKind::ScrollDown, 30, 10);
     assert!(app.dirty);
+
+    let mut config = Config::default();
+    config.ui.theme = "sumi".to_owned();
+    let mut app = fixture.app_with(config, None, false);
+    let rows = wide(&mut app);
+    let theme = app.theme.clone();
+    app.dirty = false;
+    let (x, y) = position(&rows, "client.rs");
+    mouse(&mut app, MouseEventKind::Moved, x, y);
+    assert!(app.dirty);
+    assert_eq!(buffer(&mut app, WIDE.0, WIDE.1)[(x, y)].bg, theme.hover);
+    let (x, y) = position(&rows, "pub fn get");
+    mouse(&mut app, MouseEventKind::Moved, x, y);
+    let frame = buffer(&mut app, WIDE.0, WIDE.1);
+    assert_eq!(frame[(x, y)].bg, theme.hover);
+    assert_eq!(frame[(x, y + 4)].bg, theme.background);
+    let (x, y) = position(&rows, " All ");
+    assert_eq!(
+        frame[(x - 3, y)].bg,
+        theme.hover,
+        "the active tab is filled"
+    );
+}
+
+#[test]
+fn every_panel_shows_how_to_quit_and_get_help() {
+    let fixture = Fixture::with_changes();
+    let mut app = fixture.app();
+    for key in ["1", "2", "3"] {
+        press(&mut app, &[key]);
+        for width in [WIDE.0, 70] {
+            let footer = screen(&mut app, width, 24).pop().unwrap();
+            assert!(
+                footer.contains("?  Help   q  Quit"),
+                "{key} at {width}: {footer}"
+            );
+        }
+    }
+    press(&mut app, &["1"]);
+    assert!(wide(&mut app).last().unwrap().contains("E  Open folder"));
+    press(&mut app, &["?"]);
+    let footer = wide(&mut app).pop().unwrap();
+    assert!(footer.starts_with("  esc  Close   j  Scroll"));
+    press(&mut app, &["esc", "2", "j"]);
+    comment(&mut app, "Doomed");
+    press(&mut app, &["j", "d"]);
+    let footer = wide(&mut app).pop().unwrap();
+    assert!(footer.contains("Delete c_01?") && footer.contains("y  Delete   esc  Keep"));
 }

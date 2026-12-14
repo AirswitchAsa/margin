@@ -8,18 +8,21 @@ comments to lines, ranges or files, and let any agent pick them up through a
 plain CLI.
 
 ```text
- margin / project                               HEAD → working tree · 3 files · 2 open
-──────────────────────────────────────────────────────────────────────────────────────
- Changes  All       │ src/cache.rs                  Diff  Source │ Comments     2 open
-                    │                                            │
- ▾ src              │    @@ -2,7 +2,8 @@ pub struct Cache;       │ c_01 src/cache.rs:5
-▌    cache.rs   M 2 │  4  4      pub fn get(&self, key: u32) {   │ Why the fallback?
-     client.rs    ? │  5    -        fetch(key)                  │
-     old.rs       D │▌    5 +        self.lookup(key)          ● │ c_02 src/cache.rs:5–6
-                    │     6 +            .unwrap_or_else(..)   │ │ Explain this chain.
-                    │  6  7      }                               │
-──────────────────────────────────────────────────────────────────────────────────────
- tab Focus  c Comment  v Select  s Diff/Source  e Editor  / Search  ? Help   All saved
+ margin / project                                 HEAD → working tree · 3 files · 2 open
+────────────────────────────────────────────────────────────────────────────────────────
+ Changes  All       │ src/cache.rs              Diff  Split  File │ Comments      2 open
+                    │                                             │
+ ▾ src              │       @@ -2,7 +2,8 @@ pub struct Cache;     │ c_01 src/cache.rs:5
+▌    cache.rs   M 2 │  4  4     pub fn get(&self, key: u32) {     │ Why the fallback?
+     client.rs    ? │  5    -       fetch(key)                    │
+     old.rs       D │▌    5 +       self.lookup(key)            ● │ c_02 src/cache.rs:6
+                    │       ▎ ▾ c_01  line 5                      │ Explain this chain.
+                    │       ▎   Why the fallback?                 │
+                    │     6 +           .unwrap_or_else(..)     ● │
+                    │       ▎ ▸ c_02  Explain this chain.         │
+                    │  6  7     }                                 │
+────────────────────────────────────────────────────────────────────────────────────────
+  c  Comment   v  Select   s  Diff/File   t  Split   /  Search   ?  Help   q  Quit
 ```
 
 Margin is not an editor, a Git client or an AI assistant. The editor edits, the
@@ -57,7 +60,7 @@ arm64) on the GitHub releases page.
 margin                  # working tree relative to HEAD (staged, unstaged, untracked)
 margin main...HEAD      # merge base of main and HEAD, relative to HEAD
 margin HEAD~1..HEAD     # one revision relative to another
-margin --source         # start in All Files / Source mode
+margin --source         # start with all files, showing whole files
 
 margin comments         # open comments as Markdown, for agents
 margin comments --format json [--all] [--file PATH] [--session ID]
@@ -81,32 +84,47 @@ Press `?` inside Margin for the full list, generated from your configuration.
 | Anywhere | `tab` / `shift+tab` | Focus next / previous panel |
 | | `1` `2` `3` | Focus Files / Viewer / Comments |
 | | `[` `]` | Toggle Files / Comments panel |
-| | `e` / `E` | Open the current file / the project in your editor |
+| | `e` | Open the current file in your editor |
+| | `E` | Open the project folder in your editor, or the file manager if none is set |
 | | `r` `?` `q` | Refresh, help, quit |
 | Files | `j` `k` | Move (previews the file) |
 | | `enter` | Open and focus the viewer; toggle a directory |
 | | `h` `l` | Collapse / expand |
 | | `f` | Toggle Changes / All Files |
-| | `/` | Fuzzy file search |
+| | `/` | Fuzzy file search; `enter` opens the match |
 | | `c` | Comment on the selected file |
 | Viewer | `j` `k` `ctrl+d` `ctrl+u` `g` `G` | Move the cursor |
-| | `h` `l` | Scroll horizontally |
-| | `n` `N` | Next / previous hunk (or search match) |
+| | `n` `N` | Next / previous change |
+| | `s` | Switch between the diff and the whole file |
+| | `t` | Toggle the side-by-side diff; `h` `l` move between its sides |
 | | `v` | Start or cancel a range selection |
 | | `c` / `C` | Comment on the line or range / on the file |
-| | `s` | Toggle Diff / Source |
-| | `o` | Expand folded context |
-| | `w` | Toggle line wrapping |
-| | `/` | Search code |
+| | `enter` | Unfold hidden lines, or fold and unfold a comment |
+| | `z` / `Z` | Fold or unfold the comments on this line / in the file |
+| | `c` `x` `d` | On a comment: edit, resolve or reopen, delete (asks first) |
+| | `/` | Search; `enter` goes to the next match, `esc` clears it |
+| | `w` | Toggle line wrapping (`h` `l` scroll when it is off) |
 | Comments | `j` `k` | Select a comment and show its source |
 | | `enter` | Jump to it and focus the viewer |
 | | `c` `d` `x` | Edit, delete (asks first), resolve or reopen |
 | | `a` | Show or hide resolved comments |
-| | `/` | Search comments |
-| Editor | `ctrl+s` | Submit (`enter` inserts a newline, `esc` discards) |
+| | `/` | Filter comments; `esc` clears the filter |
+| Writing | `enter` | Save the comment |
+| | `alt+enter` `ctrl+j` | New line (`shift+enter` where the terminal reports it) |
+| | `esc` | Discard |
 
-The mouse works too: click to focus and select, drag to select a range, drag a
-separator to resize a panel, scroll any panel.
+Comments appear between the code lines they refer to, and you write them in the
+same place. Open comments start unfolded and resolved ones folded to a single
+row; nothing is hidden when an agent resolves a comment, so you can check the
+result and reopen it with `x`.
+
+**Diff** shows only what changed in the review scope, with removed lines and a
+few lines of context; **Split** shows the same with the old file on the left and
+the new on the right; **File** shows the whole file as it is now. Files without
+changes only have the File view.
+
+The mouse works too: click to focus and select, click a comment to fold it,
+drag to select a range, drag a separator to resize a panel, scroll any panel.
 
 ## Configuration
 

@@ -187,17 +187,17 @@ pub fn press(app: &mut App, keys: &[&str]) {
     }
 }
 
+/// Types text into a prompt; a newline is entered the way the comment
+/// editor expects, with Alt+Enter.
 pub fn type_text(app: &mut App, text: &str) {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     for c in text.chars() {
-        let code = if c == '\n' {
-            crossterm::event::KeyCode::Enter
+        let event = if c == '\n' {
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)
         } else {
-            crossterm::event::KeyCode::Char(c)
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
         };
-        app.handle_key(crossterm::event::KeyEvent::new(
-            code,
-            crossterm::event::KeyModifiers::NONE,
-        ));
+        app.handle_key(event);
     }
 }
 
@@ -205,7 +205,7 @@ pub fn type_text(app: &mut App, text: &str) {
 pub fn comment(app: &mut App, body: &str) {
     press(app, &["c"]);
     type_text(app, body);
-    press(app, &["ctrl+s"]);
+    press(app, &["enter"]);
 }
 
 pub fn find<'a>(rows: &'a [String], needle: &str) -> &'a str {

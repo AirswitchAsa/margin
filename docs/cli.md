@@ -12,8 +12,8 @@ margin [SCOPE] [--source]
 | `margin A...B` | Merge base of `A` and `B`, relative to `B` |
 | `margin A..B` | Revision `A` relative to revision `B` |
 
-An omitted side means `HEAD`, as in Git. `--source` starts in All Files /
-Source mode. The interface needs a terminal on stdin and stdout.
+An omitted side means `HEAD`, as in Git. `--source` starts with all files
+listed and whole files shown. The interface needs a terminal on stdin and stdout.
 
 ## Agent-facing commands
 

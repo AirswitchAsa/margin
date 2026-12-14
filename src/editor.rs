@@ -34,6 +34,12 @@ pub fn substitute(template: &[String], target: &Target<'_>) -> Vec<String> {
         .collect()
 }
 
+const SYSTEM_OPENER: &str = if cfg!(target_os = "macos") {
+    "open"
+} else {
+    "xdg-open"
+};
+
 struct Templates {
     file: Vec<String>,
     directory: Vec<String>,
@@ -106,6 +112,16 @@ pub fn command(
     } else {
         templates.directory
     };
+    if template.is_empty() && target.file.is_none() {
+        // Without an editor the project still opens in the file manager.
+        return Ok(EditorCommand {
+            argv: substitute(
+                &[SYSTEM_OPENER.to_owned(), "{directory}".to_owned()],
+                target,
+            ),
+            terminal: false,
+        });
+    }
     if template.is_empty() {
         bail!("No editor configured: set [editor] in config.toml, or $VISUAL / $EDITOR");
     }
@@ -220,8 +236,12 @@ mod tests {
     }
 
     #[test]
-    fn missing_editor_is_a_configuration_error() {
-        let err = command(&EditorConfig::default(), &no_env, &target(None)).unwrap_err();
+    fn without_an_editor_files_fail_and_the_project_opens_in_the_file_manager() {
+        let file = Path::new("/work/x.rs");
+        let err = command(&EditorConfig::default(), &no_env, &target(Some(file))).unwrap_err();
         assert!(err.to_string().contains("No editor configured"));
+        let cmd = command(&EditorConfig::default(), &no_env, &target(None)).unwrap();
+        assert_eq!(cmd.argv, [SYSTEM_OPENER, "/work/my project"]);
+        assert!(!cmd.terminal);
     }
 }

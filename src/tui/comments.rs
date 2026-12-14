@@ -1,6 +1,6 @@
 use super::text;
 use super::theme::Theme;
-use super::{bar, put};
+use super::{Attention, bar, fill, put};
 use crate::review::{AnchorStatus, Comment};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -60,8 +60,10 @@ pub fn lines(
             Style::new()
                 .fg(theme.comment_selected)
                 .add_modifier(Modifier::BOLD)
+        } else if resolved {
+            Style::new().fg(theme.comment_resolved)
         } else {
-            muted
+            Style::new().fg(theme.comment_marker)
         };
         let location = text::label(&comment.location());
         let room = width.saturating_sub(comment.id.len() + 1);
@@ -87,10 +89,7 @@ pub fn lines(
             tags.push((text, style));
         };
         if resolved {
-            tag(
-                "resolved".to_owned(),
-                Style::new().fg(theme.comment_resolved),
-            );
+            tag("resolved".to_owned(), Style::new().fg(theme.success));
         }
         if let Some(anchor) = &comment.anchor {
             match anchor.status {
@@ -185,7 +184,7 @@ pub fn render(
     state: &CommentsState,
     visible: &[&Comment],
     open_count: usize,
-    focused: bool,
+    Attention { focused, hover }: Attention,
     theme: &Theme,
     area: Rect,
     buf: &mut Buffer,
@@ -224,10 +223,15 @@ pub fn render(
     }
     let selected = state.selected_index(visible);
     let lines = lines(visible, selected, text_width(area), theme);
+    let hovered = hover
+        .filter(|(x, y)| *x >= area.x && *x < area.x + area.width && *y >= top)
+        .and_then(|(_, y)| lines.get(state.scroll + (y - top) as usize)?.comment);
     for (offset, line) in lines.iter().skip(state.scroll).take(height).enumerate() {
         let y = top + offset as u16;
         if line.comment.is_some() && line.comment == selected {
             bar(buf, area, y, focused, theme);
+        } else if line.comment.is_some() && line.comment == hovered {
+            fill(buf, Rect::new(area.x, y, area.width, 1), theme.hover);
         }
         let mut x = area.x + 1;
         for (part, style) in &line.parts {
