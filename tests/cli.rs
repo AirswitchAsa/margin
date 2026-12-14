@@ -49,6 +49,7 @@ fn comments_are_exported_as_markdown_by_default() {
 #[test]
 fn json_export_is_parseable_and_versioned() {
     let fixture = reviewed();
+    fixture.commit("advance HEAD after the review");
     let value = json(&fixture, &["comments", "--format", "json"]);
     assert_eq!(value["schemaVersion"], 1);
     assert_eq!(

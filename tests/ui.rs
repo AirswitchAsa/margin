@@ -852,11 +852,12 @@ fn empty_repositories_and_clean_trees_are_handled() {
     let empty = Fixture::empty();
     let mut app = empty.app();
     assert!(has(&wide(&mut app), "No file selected"));
+    press(&mut app, &["v"]);
+    assert!(has(&wide(&mut app), "No file selected"));
     empty.write("first.txt", "hello\n");
     press(&mut app, &["r"]);
     assert_eq!(app.changed.len(), 1);
-    press(&mut app, &["1"]);
-    app.open_path("first.txt", None, None);
+    assert_eq!(app.viewer.path(), Some("first.txt"));
     assert!(has(&wide(&mut app), " 1 + hello"));
 }
 
@@ -1143,4 +1144,59 @@ fn every_panel_shows_how_to_quit_and_get_help() {
     press(&mut app, &["j", "d"]);
     let footer = wide(&mut app).pop().unwrap();
     assert!(footer.contains("Delete c_01?") && footer.contains("y  Delete   esc  Keep"));
+}
+
+#[test]
+fn refresh_during_a_draft_keeps_the_reviewed_code() {
+    let fixture = Fixture::with_changes();
+    let mut app = fixture.app();
+    press(&mut app, &["j", "c"]);
+    type_text(&mut app, "Keep this target");
+    let source = fixture.read("src/cache.rs");
+    fixture.write("src/cache.rs", &format!("// new header\n{source}"));
+    app.request_scan();
+    app.pump();
+    press(&mut app, &["enter"]);
+    let anchor = app.comments[0].anchor.as_ref().unwrap();
+    assert_eq!(anchor.selected_text.trim(), "self.lookup(key)");
+    assert_eq!(anchor.original.start_line, 5);
+    assert_eq!(anchor.current, Some(LineRange::new(6, 6)));
+}
+
+#[test]
+fn stale_edits_and_delete_confirmations_preserve_new_feedback() {
+    let fixture = Fixture::with_changes();
+    let mut first = fixture.app();
+    comment(&mut first, "original");
+    let mut second = fixture.app();
+    press(&mut second, &["3", "c"]);
+    type_text(&mut second, " draft");
+    press(&mut first, &["3", "c"]);
+    type_text(&mut first, " updated");
+    press(&mut first, &["enter"]);
+    second.handle_msg(Msg::StateChanged);
+    press(&mut second, &["enter"]);
+    assert!(matches!(second.modal, Modal::Editor(_)));
+    assert!(has(&wide(&mut second), "original draft"));
+    press(&mut second, &["esc", "d"]);
+    press(&mut first, &["c"]);
+    type_text(&mut first, " again");
+    press(&mut first, &["enter"]);
+    press(&mut second, &["y"]);
+    assert_eq!(fixture.app().comments[0].body, "original updated again");
+}
+
+#[test]
+fn comment_actions_only_target_visible_results() {
+    let fixture = Fixture::with_changes();
+    let mut app = fixture.app();
+    comment(&mut app, "first");
+    press(&mut app, &["j", "j"]);
+    comment(&mut app, "second");
+    press(&mut app, &["3", "/"]);
+    type_text(&mut app, "first");
+    press(&mut app, &["enter", "esc", "a", "x", "a", "d", "y"]);
+    assert_eq!(app.comments.len(), 1);
+    assert_eq!(app.comments[0].body, "first");
+    assert!(!app.comments[0].is_open());
 }

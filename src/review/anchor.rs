@@ -110,34 +110,44 @@ pub fn relocate(
         return (AnchorStatus::Exact, Some(original));
     }
     let wanted: Vec<&str> = anchor.selected_text.split('\n').collect();
-    let at = |range: LineRange| matches_at(lines, range.start_line as usize - 1, &wanted);
-    if at(original) {
-        return (AnchorStatus::Exact, Some(original));
-    }
-    if let Some(current) = anchor.current.filter(|range| at(*range)) {
-        return (AnchorStatus::Relocated, Some(current));
-    }
     if wanted.iter().all(|line| line.trim().is_empty()) {
-        return (AnchorStatus::Outdated, None);
+        return if matches_at(
+            lines,
+            original.start_line.saturating_sub(1) as usize,
+            &wanted,
+        ) {
+            (AnchorStatus::Exact, Some(original))
+        } else {
+            (AnchorStatus::Outdated, None)
+        };
     }
-    let candidates: Vec<usize> = (0..lines.len().saturating_sub(wanted.len() - 1))
-        .filter(|start| matches_at(lines, *start, &wanted))
-        .collect();
-    let chosen = match candidates.as_slice() {
-        [] => None,
-        [only] => Some(*only),
-        many => {
-            let mut scored: Vec<(usize, usize)> = many
-                .iter()
-                .map(|start| (context_score(lines, *start, wanted.len(), anchor), *start))
-                .collect();
-            scored.sort_by(|a, b| b.cmp(a));
-            (scored[0].0 > scored[1].0).then_some(scored[0].1)
+    let mut best = None;
+    let mut tied = false;
+    for start in 0..lines.len().saturating_sub(wanted.len() - 1) {
+        if !matches_at(lines, start, &wanted) {
+            continue;
         }
-    };
+        let known = anchor
+            .current
+            .is_some_and(|r| r.start_line as usize == start + 1);
+        let score = (context_score(lines, start, wanted.len(), anchor), known);
+        match best {
+            Some((prior, _)) if prior > score => {}
+            Some((prior, _)) if prior == score => tied = true,
+            _ => {
+                best = Some((score, start));
+                tied = false;
+            }
+        }
+    }
+    let chosen = best.filter(|_| !tied).map(|(_, start)| start);
     match chosen {
         Some(start) => (
-            AnchorStatus::Relocated,
+            if start + 1 == original.start_line as usize {
+                AnchorStatus::Exact
+            } else {
+                AnchorStatus::Relocated
+            },
             Some(LineRange::new(
                 start as u32 + 1,
                 (start + wanted.len()) as u32,

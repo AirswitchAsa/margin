@@ -290,7 +290,7 @@ fn footer(app: &App, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
                 x = put(buf, left, x, area.y, &count, muted) + 2;
             }
         }
-        Modal::ConfirmDelete { id } => {
+        Modal::ConfirmDelete { id, .. } => {
             let prompt = format!("Delete {id}? This cannot be undone.  ");
             x = put(
                 buf,

@@ -41,6 +41,8 @@ fn reviewing_leaves_the_working_tree_and_git_state_untouched() {
                 "--branch",
                 "--untracked-files=all",
             ]),
+            fixture.read("src/cache.rs"),
+            fixture.read("src/client.rs"),
             fixture.git(&["config", "--local", "--list"]),
             fixture.git(&["for-each-ref"]),
             std::fs::read_to_string(fixture.path(".git/info/exclude")).unwrap_or_default(),
@@ -127,8 +129,13 @@ fn concurrent_writers_do_not_lose_updates() {
                         review::set_resolution(&store, &[comment.id], Resolution::Resolved)
                             .unwrap();
                     } else {
-                        review::edit_comment(&store, &comment.id, &format!("{body} (edited)"))
-                            .unwrap();
+                        review::edit_comment(
+                            &store,
+                            &comment.id,
+                            &body,
+                            &format!("{body} (edited)"),
+                        )
+                        .unwrap();
                     }
                 }
             })
@@ -247,13 +254,20 @@ fn editing_keeps_identity_and_creation_time() {
     let fixture = Fixture::new();
     let (_, store, session) = open(&fixture, None);
     let created = review::add_comment(&store, &session, "README.md", "first", None).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(1100));
-    let edited = review::edit_comment(&store, &created.id, "second\nline — ünïcode").unwrap();
+    let old = "2001-01-01T00:00:00Z";
+    store
+        .update(|state| {
+            state.comments[0].updated_at = old.into();
+            Ok(())
+        })
+        .unwrap();
+    let edited =
+        review::edit_comment(&store, &created.id, &created.body, "second\nline — ünïcode").unwrap();
     assert_eq!(edited.id, created.id);
     assert_eq!(edited.created_at, created.created_at);
-    assert!(edited.updated_at > created.updated_at);
+    assert_ne!(edited.updated_at, old);
     assert_eq!(edited.body, "second\nline — ünïcode");
-    assert!(review::edit_comment(&store, &created.id, "  \n ").is_err());
+    assert!(review::edit_comment(&store, &created.id, &created.body, "  \n ").is_err());
     assert!(review::add_comment(&store, &session, "README.md", "", None).is_err());
 }
 
@@ -273,17 +287,36 @@ fn deleting_and_resolving_are_explicit_and_idempotent() {
     assert_eq!(err.to_string(), "unknown comment id: c_77");
     assert!(store.load().unwrap().comments.iter().all(|c| c.is_open()));
 
-    let first =
-        review::set_resolution(&store, std::slice::from_ref(&a), Resolution::Resolved).unwrap();
+    review::set_resolution(&store, std::slice::from_ref(&a), Resolution::Resolved).unwrap();
+    let old = "2001-01-01T00:00:00Z";
+    store
+        .update(|state| {
+            state.comments[0].updated_at = old.into();
+            Ok(())
+        })
+        .unwrap();
     let second =
         review::set_resolution(&store, std::slice::from_ref(&a), Resolution::Resolved).unwrap();
-    assert_eq!(first[0].updated_at, second[0].updated_at);
+    assert_eq!(old, second[0].updated_at);
     assert_eq!(store.load().unwrap().comments.len(), 2);
 
-    review::delete_comment(&store, &b).unwrap();
-    assert!(review::delete_comment(&store, &b).is_err());
+    review::delete_comment(&store, &b, "b").unwrap();
+    assert!(review::delete_comment(&store, &b, "b").is_err());
     let state = store.load().unwrap();
     assert_eq!(state.comments.len(), 1);
     let next = review::add_comment(&store, &session, "README.md", "c", None).unwrap();
     assert_eq!(next.id, "c_03");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_state_directory_cannot_redirect_writes_into_source() {
+    let fixture = Fixture::new();
+    std::os::unix::fs::symlink(fixture.path("src"), fixture.path(".git/margin")).unwrap();
+    let repo = fixture.repo();
+    let store = Store::new(&repo);
+    let scope = Scope::resolve(&repo, &ScopeSpec::WorkingTree).unwrap();
+    assert!(review::open_session(&store, &repo, &scope).is_err());
+    assert!(store.save_ui(&Default::default()).is_err());
+    assert_eq!(fixture.git(&["status", "--porcelain"]), "");
 }

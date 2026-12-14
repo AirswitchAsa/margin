@@ -161,6 +161,10 @@ fn comments_follow_renames_reported_by_git() {
         .find(|c| c.id == file_level.id)
         .unwrap();
     assert_eq!(file_level.path, "src/store.rs");
+    fixture.git(&["mv", "src/store.rs", "src/storage.rs"]);
+    assert_eq!(review.sync().path, "src/storage.rs");
+    fixture.git(&["mv", "src/storage.rs", "src/cache.rs"]);
+    assert_eq!(review.sync().path, "src/cache.rs");
 }
 
 #[test]
@@ -192,5 +196,18 @@ fn historical_scopes_anchor_to_committed_content() {
     assert_eq!(
         status(&review.sync()),
         (AnchorStatus::Exact, Some(LineRange::new(3, 3)))
+    );
+}
+
+#[test]
+fn stronger_context_beats_a_duplicate_at_the_original_position() {
+    let fixture = Fixture::new();
+    let review = Review::open(&fixture, None);
+    fixture.write("calls", "before\ncall()\nafter\n");
+    review.comment(Side::New, "calls", 2, 2);
+    fixture.write("calls", "elsewhere\ncall()\nbefore\ncall()\nafter\n");
+    assert_eq!(
+        status(&review.sync()),
+        (AnchorStatus::Relocated, Some(LineRange::new(4, 4)))
     );
 }

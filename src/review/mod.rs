@@ -8,7 +8,7 @@ pub use comment::{Anchor, AnchorStatus, Comment, LineRange, Original, Resolution
 pub use session::Session;
 pub use store::{State, Store, UiState};
 
-use crate::git::{Blob, ChangedFile, Repo, Scope, ScopeSpec, Target, diff};
+use crate::git::{Blob, ChangedFile, Repo, Scope, Target, diff};
 use crate::time;
 use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
@@ -73,10 +73,10 @@ pub fn add_comment(
     })
 }
 
-pub fn edit_comment(store: &Store, id: &str, body: &str) -> Result<Comment> {
+pub fn edit_comment(store: &Store, id: &str, original: &str, body: &str) -> Result<Comment> {
     let body = clean_body(body)?;
     store.update(|state| {
-        let comment = find_mut(state, id)?;
+        let comment = unchanged(state, id, original)?;
         if comment.body != body {
             comment.body = body;
             comment.updated_at = time::now();
@@ -85,9 +85,9 @@ pub fn edit_comment(store: &Store, id: &str, body: &str) -> Result<Comment> {
     })
 }
 
-pub fn delete_comment(store: &Store, id: &str) -> Result<()> {
+pub fn delete_comment(store: &Store, id: &str, original: &str) -> Result<()> {
     store.update(|state| {
-        find_mut(state, id)?;
+        unchanged(state, id, original)?;
         state.comments.retain(|c| c.id != id);
         Ok(())
     })
@@ -125,12 +125,16 @@ fn clean_body(body: &str) -> Result<String> {
     Ok(body)
 }
 
-fn find_mut<'a>(state: &'a mut State, id: &str) -> Result<&'a mut Comment> {
-    state
+fn unchanged<'a>(state: &'a mut State, id: &str, original: &str) -> Result<&'a mut Comment> {
+    let comment = state
         .comments
         .iter_mut()
         .find(|c| c.id == id)
-        .ok_or_else(|| anyhow!("unknown comment id: {id}"))
+        .ok_or_else(|| anyhow!("{id} was deleted"))?;
+    if comment.body != original {
+        bail!("{id} changed elsewhere. Review the latest comment first");
+    }
+    Ok(comment)
 }
 
 pub fn session_comments(state: &State, session_id: &str) -> Vec<Comment> {
@@ -167,76 +171,94 @@ pub fn side_bytes(repo: &Repo, scope: &Scope, side: Side, path: &str) -> Option<
 
 /// Content hash and lines of one side of a file.
 type Content = (String, Vec<String>);
-type Located = (AnchorStatus, Option<LineRange>);
 
-/// Re-evaluates every anchor of the session against current content and
-/// persists whatever changed. Resolution status is never touched.
 pub fn sync_anchors(
     store: &Store,
     repo: &Repo,
     scope: &Scope,
     session_id: &str,
     changed: &[ChangedFile],
-) -> Result<bool> {
-    let state = store.load()?;
-    let mut snapshots: HashMap<(Side, String), Option<Content>> = HashMap::new();
-    let mut snapshot = |side: Side, path: &str| {
-        snapshots
-            .entry((side, path.to_owned()))
-            .or_insert_with(|| {
-                let bytes = side_bytes(repo, scope, side, path)?;
-                let text = String::from_utf8(bytes.clone()).ok()?;
-                Some((anchor::content_hash(&bytes), anchor::split_lines(&text)))
-            })
-            .clone()
+) -> Result<()> {
+    let before = store.load()?;
+    let Some(session) = before.session(session_id) else {
+        bail!("unknown session '{session_id}'");
     };
-    let mut updates: Vec<(String, String, Option<Located>)> = Vec::new();
-    for comment in state.comments.iter().filter(|c| c.session_id == session_id) {
+    let mut snapshots: HashMap<(Side, String), Option<Content>> = HashMap::new();
+    let mut updates = HashMap::new();
+    for comment in before
+        .comments
+        .iter()
+        .filter(|c| c.session_id == session_id)
+    {
         let side = comment.anchor.as_ref().map_or(Side::New, |a| a.side);
-        let mut path = comment.path.clone();
-        let mut content = snapshot(side, &path);
-        if content.is_none() && side == Side::New {
-            let renamed = changed
-                .iter()
-                .find(|f| f.old_path.as_deref() == Some(path.as_str()));
-            if let Some(file) = renamed {
-                path = file.path.clone();
-                content = snapshot(side, &path);
-            }
+        let mut path = comment.path.as_str();
+        let original = comment.anchor.as_ref().map(|a| a.original.path.as_str());
+        if side == Side::New
+            && let Some(file) = changed.iter().find(|f| {
+                f.old_path
+                    .as_deref()
+                    .is_some_and(|old| old == path || Some(old) == original)
+            })
+        {
+            path = &file.path;
         }
-        let located = comment.anchor.as_ref().map(|a| match &content {
-            Some((hash, lines)) => anchor::relocate(a, hash, lines),
-            None => (AnchorStatus::Outdated, None),
+        let located = comment.anchor.as_ref().map(|anchor| {
+            let mut snapshot = |path: &str| {
+                let content = snapshots.entry((side, path.to_owned())).or_insert_with(|| {
+                    let bytes = side_bytes(repo, scope, side, path)?;
+                    let text = std::str::from_utf8(&bytes).ok()?;
+                    Some((anchor::content_hash(&bytes), anchor::split_lines(text)))
+                });
+                content
+                    .as_ref()
+                    .map(|(hash, lines)| anchor::relocate(anchor, hash, lines))
+            };
+            let mut result = snapshot(path);
+            if result.is_none() && path != anchor.original.path {
+                result = snapshot(&anchor.original.path);
+                if result.is_some() {
+                    path = &anchor.original.path;
+                }
+            }
+            result.unwrap_or((AnchorStatus::Outdated, None))
         });
-        let anchor_changed = match (&comment.anchor, &located) {
-            (Some(a), Some((status, current))) => a.status != *status || a.current != *current,
-            _ => false,
-        };
-        if anchor_changed || path != comment.path {
-            updates.push((comment.id.clone(), path, located));
+        if comment.path != path || located != comment.anchor.as_ref().map(|a| (a.status, a.current))
+        {
+            updates.insert(comment.id.as_str(), (comment, path, located));
         }
     }
-    if updates.is_empty() {
-        return Ok(false);
+    if updates.is_empty()
+        && session.base_oid == scope.base_oid
+        && session.target_oid.as_deref() == scope.target_oid()
+    {
+        return Ok(());
     }
     store.update(|state| {
-        for (id, path, located) in &updates {
-            let Some(comment) = state.comments.iter_mut().find(|c| &c.id == id) else {
+        let Some(current) = state.sessions.iter_mut().find(|s| s.id == session_id) else {
+            bail!("unknown session '{session_id}'");
+        };
+        if current.base_oid != session.base_oid || current.target_oid != session.target_oid {
+            return Ok(());
+        }
+        current.base_oid.clone_from(&scope.base_oid);
+        current.target_oid = scope.target_oid().map(str::to_owned);
+        for comment in state
+            .comments
+            .iter_mut()
+            .filter(|c| c.session_id == session_id)
+        {
+            let Some((previous, path, located)) = updates.remove(comment.id.as_str()) else {
                 continue;
             };
-            comment.path = path.clone();
+            if comment.path != previous.path || comment.anchor != previous.anchor {
+                continue;
+            }
+            comment.path = path.to_owned();
             if let (Some(anchor), Some((status, current))) = (&mut comment.anchor, located) {
-                anchor.status = *status;
-                anchor.current = *current;
+                anchor.status = status;
+                anchor.current = current;
             }
         }
         Ok(())
-    })?;
-    Ok(true)
-}
-
-/// Resolves the scope a stored session was created with, for agent-facing
-/// commands that need current source content.
-pub fn session_scope(repo: &Repo, spec: &ScopeSpec) -> Result<Scope> {
-    Scope::resolve(repo, spec)
+    })
 }

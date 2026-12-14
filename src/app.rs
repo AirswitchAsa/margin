@@ -182,7 +182,7 @@ pub enum Modal {
     None,
     Editor(EditorState),
     Search(SearchState),
-    ConfirmDelete { id: String },
+    ConfirmDelete { id: String, original: String },
     Help { scroll: usize },
 }
 
@@ -232,6 +232,7 @@ pub struct App {
     file_seq: u64,
     pending_open: Option<OpenIntent>,
     scan_due: Option<Instant>,
+    refresh_after_draft: bool,
     ui_due: Option<Instant>,
     ui_locked: bool,
     drag: Option<Drag>,
@@ -291,6 +292,7 @@ impl App {
             file_seq: 0,
             pending_open: None,
             scan_due: None,
+            refresh_after_draft: false,
             ui_due: None,
             ui_locked,
             drag: None,
@@ -392,8 +394,11 @@ impl App {
             Ok(state) => {
                 self.comments = review::session_comments(&state, &self.session.id);
                 self.rebuild_files();
-                self.viewer.markers = self.markers();
-                self.viewer.refresh_rows();
+                let markers = self.markers();
+                if self.viewer.markers != markers {
+                    self.viewer.markers = markers;
+                    self.viewer.refresh_rows();
+                }
                 let visible = self.panel.visible(&self.comments);
                 if self.panel.selected_index(&visible).is_none() {
                     self.panel.selected = None;
@@ -429,6 +434,7 @@ impl App {
             Err(err) => {
                 let message = format!("{err:#}");
                 self.save_error = Some(message.clone());
+                self.reload_comments();
                 self.error(message);
                 None
             }
@@ -474,23 +480,45 @@ impl App {
             }
             Msg::StateChanged => self.reload_comments(),
         }
-        self.pump();
     }
 
     fn apply_scan(&mut self, scan: Scan) {
+        if matches!(self.modal, Modal::Editor(_)) {
+            self.refresh_after_draft = true;
+            return;
+        }
         self.scope = scan.scope;
+        self.session.base_oid.clone_from(&self.scope.base_oid);
+        self.session.target_oid = self.scope.target_oid().map(str::to_owned);
         self.changed = scan.changed;
         self.all_files = scan.all_files;
         self.sync_comments();
         if let Some(path) = self.viewer.path().map(str::to_owned) {
+            if let Some(renamed) = self
+                .changed
+                .iter()
+                .find(|f| f.old_path.as_deref() == Some(&path))
+            {
+                let new = renamed.path.clone();
+                let target = self.viewer.cursor_pos();
+                self.reveal_in_files(&new);
+                self.open_file(&new, target, Some(self.viewer.mode));
+                return;
+            }
             let entry = self.entry_for(&path);
             self.viewer.entry = Some(entry.clone());
             self.request_file(entry);
+        } else if let Some(first) = self.files.nodes.iter().find(|n| !n.is_dir) {
+            self.open_file(&first.path.clone(), None, None);
         }
         self.dirty = true;
     }
 
     fn apply_file(&mut self, data: Arc<FileData>) {
+        if matches!(self.modal, Modal::Editor(_)) && self.viewer.data.is_some() {
+            self.refresh_after_draft = true;
+            return;
+        }
         self.viewer.loading = false;
         self.dirty = true;
         let intent = self.pending_open.take();
@@ -594,6 +622,7 @@ impl App {
         let entry = self.entry_for(path);
         self.viewer.entry = Some(entry.clone());
         self.viewer.data = None;
+        self.viewer.markers.clear();
         self.viewer.clear_rows();
         self.viewer.loading = true;
         self.pending_open = Some(OpenIntent { target, mode });
@@ -776,7 +805,10 @@ impl App {
     pub fn dispatch(&mut self, action: Action) {
         self.dirty = true;
         match self.modal {
-            Modal::Editor(_) => return self.editor_action(action),
+            Modal::Editor(_) => {
+                self.editor_action(action);
+                return self.pump();
+            }
             Modal::Search(_) => return self.search_action(action),
             Modal::ConfirmDelete { .. } => return self.confirm_action(action),
             Modal::Help { .. } => return self.help_action(action),
@@ -810,10 +842,7 @@ impl App {
                 self.ui_changed();
             }
             Action::Help => self.modal = Modal::Help { scroll: 0 },
-            Action::Refresh => {
-                self.request_scan();
-                self.info("Refreshed");
-            }
+            Action::Refresh => self.request_scan(),
             Action::OpenEditor => self.open_editor(true),
             Action::OpenProject => self.open_editor(false),
             Action::Cancel => self.cancel(),
@@ -842,16 +871,22 @@ impl App {
     fn set_focus(&mut self, focus: Focus) {
         self.focus = focus;
         self.viewer.reveal = Reveal::Nearest;
-        if focus == Focus::Comments && self.panel.selected.is_none() {
+        if focus == Focus::Comments {
+            self.ensure_comment_selection();
+        }
+        self.ui_changed();
+    }
+
+    fn ensure_comment_selection(&mut self) {
+        if self.selected_comment().is_none() {
             let first = self
                 .panel
                 .visible(&self.comments)
                 .first()
                 .map(|c| c.id.clone());
             self.panel.selected = first;
-            self.panel.reveal = true;
         }
-        self.ui_changed();
+        self.panel.reveal = true;
     }
 
     fn cycle_focus(&mut self, step: isize) {
@@ -871,7 +906,10 @@ impl App {
     fn cancel(&mut self) {
         match self.focus {
             Focus::Viewer | Focus::Files => self.viewer.selection = None,
-            Focus::Comments => self.panel.filter.clear(),
+            Focus::Comments => {
+                self.panel.filter.clear();
+                self.ensure_comment_selection();
+            }
         }
     }
 
@@ -993,10 +1031,20 @@ impl App {
                 }
             }
             Action::SelectRange => {
-                self.viewer.selection = match self.viewer.selection {
-                    Some(_) => None,
-                    None => Some(self.viewer.cursor),
-                };
+                if self.viewer.selection.is_none()
+                    && !self
+                        .viewer
+                        .rows
+                        .get(self.viewer.cursor)
+                        .is_some_and(|r| r.is_source())
+                {
+                    return self.info("Start a selection on a code line");
+                }
+                self.viewer.selection = self
+                    .viewer
+                    .selection
+                    .is_none()
+                    .then_some(self.viewer.cursor);
             }
             Action::AddComment => return self.begin_comment(),
             Action::FileComment => match self.viewer.path().map(str::to_owned) {
@@ -1041,7 +1089,10 @@ impl App {
                 match (comment, action) {
                     (None, _) => self.info("No comment on this line"),
                     (Some(comment), Action::Delete) => {
-                        self.modal = Modal::ConfirmDelete { id: comment.id }
+                        self.modal = Modal::ConfirmDelete {
+                            id: comment.id,
+                            original: comment.body,
+                        }
                     }
                     (Some(comment), _) => self.toggle_resolution(&comment),
                 }
@@ -1146,6 +1197,9 @@ impl App {
     /// Removes the inline editor and puts the cursor back on its target.
     fn close_draft(&mut self) {
         self.modal = Modal::None;
+        if std::mem::take(&mut self.refresh_after_draft) {
+            self.request_scan();
+        }
         let Some(draft) = self.viewer.draft.take() else {
             return;
         };
@@ -1230,7 +1284,10 @@ impl App {
             Place::Replace(comment.id.clone()),
             EditorState {
                 title: format!("Edit {} · {}", comment.id, comment.location()),
-                target: EditTarget::Existing { id: id.to_owned() },
+                target: EditTarget::Existing {
+                    id: id.to_owned(),
+                    original: comment.body.clone(),
+                },
                 text: TextArea::new(&comment.body),
             },
         );
@@ -1239,6 +1296,7 @@ impl App {
     fn editor_action(&mut self, action: Action) {
         match action {
             Action::Cancel => {
+                self.save_error = None;
                 self.close_draft();
                 self.info("Draft discarded");
             }
@@ -1261,7 +1319,9 @@ impl App {
         }
         let body = editor.text.text();
         let result = match &editor.target {
-            EditTarget::Existing { id } => review::edit_comment(&self.store, id, &body),
+            EditTarget::Existing { id, original } => {
+                review::edit_comment(&self.store, id, original, &body)
+            }
             EditTarget::File { path } => {
                 review::add_comment(&self.store, &self.session.id, path, &body, None)
             }
@@ -1300,7 +1360,11 @@ impl App {
 
     fn selected_comment(&self) -> Option<Comment> {
         let id = self.panel.selected.as_deref()?;
-        self.comments.iter().find(|c| c.id == id).cloned()
+        self.panel
+            .visible(&self.comments)
+            .into_iter()
+            .find(|c| c.id == id)
+            .cloned()
     }
 
     fn move_comment(&mut self, step: isize) {
@@ -1348,7 +1412,7 @@ impl App {
             Action::MoveUp => self.move_comment(-1),
             Action::ToggleResolved => {
                 self.panel.show_resolved = !self.panel.show_resolved;
-                self.panel.reveal = true;
+                self.ensure_comment_selection();
                 self.ui_changed();
             }
             _ => {
@@ -1361,7 +1425,12 @@ impl App {
                         self.set_focus(Focus::Viewer);
                     }
                     Action::Edit => self.begin_edit(&comment.id),
-                    Action::Delete => self.modal = Modal::ConfirmDelete { id: comment.id },
+                    Action::Delete => {
+                        self.modal = Modal::ConfirmDelete {
+                            id: comment.id,
+                            original: comment.body,
+                        }
+                    }
                     Action::ToggleResolution => self.toggle_resolution(&comment),
                     _ => {}
                 }
@@ -1401,10 +1470,11 @@ impl App {
     }
 
     fn confirm_action(&mut self, action: Action) {
-        let Modal::ConfirmDelete { id } = &self.modal else {
+        let Modal::ConfirmDelete { id, original } = &self.modal else {
             return;
         };
         let id = id.clone();
+        let original = original.clone();
         match action {
             Action::Confirm => {
                 self.modal = Modal::None;
@@ -1414,7 +1484,7 @@ impl App {
                     .iter()
                     .map(|c| c.id.clone())
                     .collect();
-                let result = review::delete_comment(&self.store, &id);
+                let result = review::delete_comment(&self.store, &id, &original);
                 if self.persist(result).is_some() {
                     self.keep_selection_near(&before, &id);
                     self.info(format!("Deleted {id}"));
@@ -1460,6 +1530,7 @@ impl App {
             Focus::Comments => {
                 self.panel.filter = query;
                 self.panel.scroll = 0;
+                self.ensure_comment_selection();
             }
         }
     }
@@ -1494,14 +1565,7 @@ impl App {
             }
             (Action::Confirm, Focus::Comments) => {
                 self.modal = Modal::None;
-                let first = self
-                    .panel
-                    .visible(&self.comments)
-                    .first()
-                    .map(|c| (*c).clone());
-                if let Some(comment) = first
-                    && self.selected_comment().is_none()
-                {
+                if let Some(comment) = self.selected_comment() {
                     self.select_comment(&comment);
                 }
             }
@@ -1516,7 +1580,10 @@ impl App {
                         }
                     }
                     Focus::Viewer => self.viewer.search = None,
-                    Focus::Comments => self.panel.filter.clear(),
+                    Focus::Comments => {
+                        self.panel.filter.clear();
+                        self.ensure_comment_selection();
+                    }
                 }
             }
             _ => {}

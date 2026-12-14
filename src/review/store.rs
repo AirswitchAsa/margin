@@ -3,7 +3,7 @@ use super::session::Session;
 use crate::git::Repo;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -86,6 +86,22 @@ impl Store {
         self.dir.join("ui-state.json")
     }
 
+    fn ensure_dir(&self) -> Result<()> {
+        match fs::create_dir(&self.dir) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if err.kind() == ErrorKind::AlreadyExists
+                    && self.dir.symlink_metadata()?.is_dir() =>
+            {
+                Ok(())
+            }
+            Err(err) => bail!(
+                "Cannot create review directory {}: {err}",
+                self.dir.display()
+            ),
+        }
+    }
+
     /// Reads the latest complete snapshot. Writers replace the file
     /// atomically, so no lock is needed here.
     pub fn load(&self) -> Result<State> {
@@ -114,9 +130,14 @@ impl Store {
     /// Locked read-modify-write. The closure always sees the latest persisted
     /// state; nothing is written when it fails or changes nothing.
     pub fn update<T>(&self, mutate: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
-        fs::create_dir_all(&self.dir)
-            .with_context(|| format!("cannot create {}", self.dir.display()))?;
+        self.ensure_dir()?;
         let lock_path = self.dir.join("state.lock");
+        if lock_path.is_symlink() {
+            bail!(
+                "Refusing to lock a symbolic link at {}",
+                lock_path.display()
+            );
+        }
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -145,7 +166,7 @@ impl Store {
     }
 
     pub fn save_ui(&self, ui: &UiState) -> Result<()> {
-        fs::create_dir_all(&self.dir)?;
+        self.ensure_dir()?;
         let mut json = serde_json::to_vec_pretty(ui)?;
         json.push(b'\n');
         write_atomic(&self.ui_path(), &json)
@@ -153,17 +174,13 @@ impl Store {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = path.with_file_name(format!("{name}.tmp-{}", std::process::id()));
-    let written = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if let Err(err) = written {
-        let _ = fs::remove_file(&tmp);
-        bail!("cannot write {}: {err}", path.display());
-    }
+    let mut tmp = tempfile::Builder::new()
+        .prefix("state.json.tmp-")
+        .tempfile_in(path.parent().context("missing state directory")?)
+        .with_context(|| format!("cannot create a temporary file for {}", path.display()))?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .with_context(|| format!("cannot save {}", path.display()))?;
     Ok(())
 }

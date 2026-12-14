@@ -195,8 +195,11 @@ fn refreshed(
         review::sync_anchors(store, repo, &scope, &session.id, &changed)
     });
     match synced {
-        Ok(true) => Ok((store.load()?, Some(session))),
-        Ok(false) => Ok((state, Some(session))),
+        Ok(()) => {
+            let state = store.load()?;
+            let session = state.session(&session.id).cloned();
+            Ok((state, session))
+        }
         Err(err) => {
             eprintln!("margin: warning: anchor positions were not refreshed: {err:#}");
             Ok((state, Some(session)))

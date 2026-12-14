@@ -183,6 +183,9 @@ pub fn read_worktree(repo: &Repo, path: &str) -> Blob {
     if meta.is_dir() {
         return Blob::Directory;
     }
+    if !meta.is_file() {
+        return Blob::Missing;
+    }
     if meta.len() > MAX_FILE_BYTES {
         return Blob::TooLarge(meta.len());
     }

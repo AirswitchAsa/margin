@@ -15,6 +15,7 @@ pub enum EditTarget {
     },
     Existing {
         id: String,
+        original: String,
     },
 }
 

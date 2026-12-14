@@ -68,16 +68,20 @@ impl Repo {
                 stderr_line(&output)
             );
         }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut lines = text.lines().map(PathBuf::from);
-        match (lines.next(), lines.next(), lines.next()) {
-            (Some(root), Some(git_dir), Some(common_dir)) => Ok(Repo {
-                root,
-                git_dir,
-                common_dir,
-            }),
-            _ => bail!("unexpected output from git rev-parse"),
+        let text = std::str::from_utf8(&output.stdout)
+            .map_err(|_| anyhow!("Repository paths must be UTF-8"))?;
+        let paths: Vec<_> = text.split_terminator('\n').map(PathBuf::from).collect();
+        let Ok([root, git_dir, common_dir]) = <[_; 3]>::try_from(paths) else {
+            bail!("Cannot identify Git directories. Check for newlines in the repository path")
+        };
+        if !root.is_absolute() || !git_dir.is_absolute() || !common_dir.is_absolute() {
+            bail!("Expected absolute paths from git rev-parse");
         }
+        Ok(Repo {
+            root,
+            git_dir,
+            common_dir,
+        })
     }
 
     pub fn git<I, S>(&self, args: I) -> Result<Vec<u8>>
