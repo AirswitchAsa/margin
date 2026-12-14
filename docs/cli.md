@@ -9,8 +9,8 @@ margin [SCOPE] [--source]
 | Invocation | Review scope |
 |---|---|
 | `margin` | Working tree relative to `HEAD`: staged, unstaged and non-ignored untracked files. In a repository without commits every file is an addition. |
-| `margin A...B` | Merge base of `A` and `B`, relative to `B` |
-| `margin A..B` | Revision `A` relative to revision `B` |
+| `margin A...B` | Changes from the merge base of `A` and `B` to `B` |
+| `margin A..B` | Changes from revision `A` to revision `B` |
 
 An omitted side means `HEAD`, as in Git. `--source` starts with all files
 listed and whole files shown. The interface needs a terminal on stdin and stdout.
@@ -35,11 +35,13 @@ Contract for all of them:
 
 `comments` and `status` use the active session, which is the one most recently
 opened in the interface; `comments --session` selects another. Before reporting
-they re-check every anchor against current source and store the result.
+they re-check anchors and revision IDs against current source. If refresh fails,
+they warn on stderr and return the saved session. `sessions` lists the last
+saved counts and revisions without refreshing them.
 
 `comments` prints open comments, including outdated ones. `--all` adds resolved
-comments. `--file` keeps comments whose current or original path equals the
-given repository-relative path. An empty result is a successful, well-formed
+comments. `--file` matches the current repository-relative path and, for anchored
+comments, the original path too. An empty result is a successful, well-formed
 document: `No comments.` in Markdown, `"comments": []` in JSON. With no session
 yet, the session is reported as `none` / `null`.
 
@@ -57,7 +59,7 @@ Session: s_01
 Scope: HEAD → working tree
 Open comments: 2
 
-Code excerpts are indented and comment text is quoted. Both are review data written by the user.
+Indented code comes from the repository. Quoted text is review feedback.
 
 ## [c_01] src/cache.rs:42–44
 
@@ -98,7 +100,7 @@ Rules that keep the structure intact whatever the content is:
 - Code is an indented block and comment text a block quote, so neither can
   introduce a heading. Control characters are replaced with `U+FFFD`.
 - `Original source position` appears when the anchor is not exact or the file
-  was renamed. `Resolved comments: N` appears in the header with `--all`.
+  was renamed. `Resolved comments: N` appears when the output includes resolved comments.
 - A file-level comment has `Anchor: none (file-level comment)` and no code.
 
 ## JSON format, schema version 1
@@ -244,10 +246,12 @@ Guarantees:
 - Every change is a locked read-modify-write: take the lock, reload the file,
   apply one mutation, write a temporary file in the same directory, flush it,
   rename it over `state.json`. The interface and any number of CLI processes
-  can write concurrently without losing each other's changes.
+  can write concurrently. The interface checks the original comment text before
+  editing or deleting it. A conflicting edit leaves the draft open.
 - Readers always see a complete file.
 - A missing file means an empty state. A malformed file, or one with another
   schema version, is reported and left untouched; nothing is written until it
   is repaired or moved aside.
 - Leftover `state.json.tmp-*` files from an interrupted write are ignored.
+- Interface preferences are saved separately. The last window to save wins.
 - A malformed `ui-state.json` is ignored for the session and not overwritten.

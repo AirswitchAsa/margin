@@ -2,9 +2,10 @@
 name = "margin"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.91"
 description = "Code review, in the margins: a local-first terminal workspace for reviewing code and leaving feedback for coding agents."
 license = "MIT"
+repository = "https://github.com/AirswitchAsa/margin"
 readme = "README.md"
 keywords = ["code-review", "tui", "git", "diff"]
 categories = ["command-line-utilities", "development-tools"]

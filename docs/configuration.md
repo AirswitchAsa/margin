@@ -10,7 +10,7 @@ start until they are fixed.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `theme` | `"terminal"` | A built-in theme or the name of a file in `themes/` |
+| `theme` | `"auto"` | A built-in theme or the name of a file in `themes/` |
 | `file_panel_width` | about 20% | Width of the Files panel in columns |
 | `comment_panel_width` | about 25% | Width of the Comments panel in columns |
 | `show_files` | `true` | Show the Files panel |
@@ -20,11 +20,11 @@ start until they are fixed.
 | `mouse` | `true` | Enable mouse support |
 | `inline_comments` | `true` | Show comments between the code lines they refer to. When `false`, the viewer only marks commented lines and comments are read in the panel. |
 
-The viewer always gets the remaining width and keeps at least 40 columns: on
-narrow terminals the side panels collapse, the unfocused one first. Panel
-visibility, panel widths, wrapping and the side-by-side diff changed while
-Margin is running are remembered per worktree and take precedence over this
-file.
+Side panels collapse when the viewer would have fewer than 40 columns. Below
+55 columns the focused panel fills the screen. The inline editor temporarily
+brings the viewer forward. Margin remembers changes to panel visibility, panel
+widths, wrapping and Split per worktree. Values that match this file are
+cleared from the saved preferences.
 
 ## `[diff]`
 
@@ -59,13 +59,19 @@ Placeholders are replaced inside each argument:
 | `{column}` | One-based column, currently always `1` |
 | `{directory}` | Absolute path of the project root |
 
-Examples:
+For VS Code, use the following settings.
 
 ```toml
-file = ["code", "-g", "{file}:{line}"]       # VS Code
+[editor]
+file = ["code", "-g", "{file}:{line}"]
 directory = ["code", "{directory}"]
+```
 
-file = ["nvim", "+{line}", "{file}"]         # Neovim
+For Neovim, let Margin hand over the terminal.
+
+```toml
+[editor]
+file = ["nvim", "+{line}", "{file}"]
 directory = ["nvim", "{directory}"]
 terminal = true
 ```
@@ -73,7 +79,7 @@ terminal = true
 To open the project folder somewhere else, set `directory` on its own, for
 example `directory = ["open", "{directory}"]` for Finder.
 
-Without `file` or `directory`, Margin uses `$VISUAL`, then `$EDITOR`. It knows
+For each missing command, Margin tries `$VISUAL`, then `$EDITOR`. It knows
 the line syntax of `vi`, `vim`, `nvim`, `nano`, `emacs`, `micro`, `kak`, `hx`,
 `helix`, `code`, `code-insiders`, `codium`, `cursor`, `windsurf`, `zed` and `subl`; other editors receive
 only the file path and are assumed to run in the terminal. With no editor at
@@ -82,9 +88,8 @@ file manager (`open` on macOS, `xdg-open` on Linux).
 
 Editing always targets the working tree. When the cursor is on a removed line,
 the nearest current line is opened and Margin says so. When a historical scope
-shows content that differs from the working-tree file, the file is opened
-without a line position. A file that does not exist in the working tree cannot
-be opened.
+shows different content, Margin requests line 1 in the working file. The file
+must exist in the working tree.
 
 ## `[keybindings.<context>]`
 
@@ -138,14 +143,14 @@ actions in the same context is an error; rebind or disable one of them.
 |---|---|---|
 | `move_down` | `j`, `down` | Move down |
 | `move_up` | `k`, `up` | Move up |
-| `expand` | `l`, `right` | Expand directory |
-| `collapse` | `h`, `left` | Collapse directory, or go to the parent |
-| `select` | `enter` | Open the file and focus the viewer; toggle a directory |
-| `toggle_scope` | `f` | Toggle Changes / All Files |
+| `expand` | `l`, `right` | Expand folder or move to first child |
+| `collapse` | `h`, `left` | Collapse folder or move to parent |
+| `select` | `enter` | Open file in Viewer or toggle folder |
+| `toggle_scope` | `f` | Switch between Changes and All |
 | `search` | `/` | Fuzzy file search |
 | `add_comment` | `c` | Comment on the selected file |
-| `page_down` | `ctrl+d`, `pagedown` | Page down |
-| `page_up` | `ctrl+u`, `pageup` | Page up |
+| `page_down` | `ctrl+d`, `pagedown` | Half page down |
+| `page_up` | `ctrl+u`, `pageup` | Half page up |
 | `top` | `g`, `home` | Jump to first |
 | `bottom` | `shift+g`, `end` | Jump to last |
 
@@ -155,8 +160,8 @@ actions in the same context is an error; rebind or disable one of them.
 |---|---|---|
 | `move_down` | `j`, `down` | Move cursor down |
 | `move_up` | `k`, `up` | Move cursor up |
-| `scroll_left` | `h`, `left` | Scroll left; side by side, move to the old side |
-| `scroll_right` | `l`, `right` | Scroll right; side by side, move to the new side |
+| `scroll_left` | `h`, `left` | Scroll left or choose the old side in Split |
+| `scroll_right` | `l`, `right` | Scroll right or choose the new side in Split |
 | `half_page_down` | `ctrl+d`, `pagedown` | Half page down |
 | `half_page_up` | `ctrl+u`, `pageup` | Half page up |
 | `top` | `g`, `home` | Jump to beginning |
@@ -166,12 +171,12 @@ actions in the same context is an error; rebind or disable one of them.
 | `select_range` | `v` | Toggle range selection |
 | `add_comment` | `c` | Comment on the line or selection; on a comment, edit it |
 | `file_comment` | `shift+c` | Comment on the whole file |
-| `toggle_source` | `s` | Switch between the changes and the whole file |
-| `toggle_split` | `t` | Toggle side-by-side diff |
+| `toggle_source` | `s` | Switch between Diff and File |
+| `toggle_split` | `t` | Switch between Split and Diff |
 | `search` | `/` | Search code |
-| `expand_context` | `enter`, `o` | Unfold hidden lines; on a comment, fold or unfold it |
-| `toggle_comment` | `z` | Fold or unfold the comments on this line |
-| `toggle_all_comments` | `shift+z` | Fold or unfold every comment in the file |
+| `expand_context` | `enter`, `o` | Expand hidden lines or toggle a comment |
+| `toggle_comment` | `z` | Fold or expand the comments on this line |
+| `toggle_all_comments` | `shift+z` | Fold or expand every comment in the file |
 | `toggle_resolution` | `x` | Resolve or reopen the comment here |
 | `delete` | `d` | Delete the comment here (asks first) |
 | `toggle_wrap` | `w` | Toggle line wrapping |
@@ -225,7 +230,8 @@ Built-in themes:
 
 | Name | |
 |---|---|
-| `terminal` | Default. Text in the terminal's sixteen colours on its own background. Margin asks the terminal for its background and foreground and blends the quiet shades for bars, hover and diff tints from them; a terminal that does not answer gets no shading. |
+| `auto` | Default. Use `sora` on a light terminal and `yozora` on a dark one. If the terminal does not answer within 200 ms, use `yozora`. Fall back to `terminal` on 16-colour terminals. |
+| `terminal` | Keep the terminal background and ANSI syntax colours. Use the reported foreground and background to shade the interface. Without a reply, omit shading. |
 | `sora`, `washi`, `sakura`, `fuji`, `ruri` | Light palettes |
 | `yozora`, `sumi`, `hisui`, `shinonome`, `yamabuki` | Dark palettes |
 
@@ -236,7 +242,8 @@ secondary, add, remove, keyword). Borders, muted text, selection and the diff
 tints are blends of those seeds, which keeps the tints restrained on every
 palette.
 
-Palette themes use 24-bit colour when `COLORTERM` is `truecolor` or `24bit`.
+Palette themes use 24-bit colour when `COLORTERM` is `truecolor` or `24bit`, or
+`TERM` includes `direct`.
 Otherwise they are mapped to the 256-colour palette, or, on terminals without
 it, to the sixteen ANSI colours with background tints dropped.
 
@@ -269,10 +276,10 @@ Colours are `#rrggbb`, a 256-colour index (`0`–`255`), an ANSI name (`black`,
 | `muted` | Line numbers, secondary text |
 | `border` | Separators |
 | `focus` | Focused panel title, cursor bar |
-| `selection` | Background of selected rows and ranges |
-| `cursor` | Background of the cursor line |
+| `selection` | Background of active tabs, selected rows and ranges |
+| `cursor` | Background of the cursor, inline editor and key hints |
 | `surface` | Background of the header, footer, comment blocks and folded lines |
-| `hover` | Background under the pointer, of active tabs and of key hints |
+| `hover` | Background under the pointer |
 | `diff.added.background`, `diff.deleted.background` | Diff line tints |
 | `diff.added.foreground`, `diff.deleted.foreground` | Diff signs and line numbers |
 | `diff.added.emphasis`, `diff.deleted.emphasis` | Changed words within a line |

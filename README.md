@@ -8,25 +8,22 @@ comments to lines, ranges or files, and let any agent pick them up through a
 plain CLI.
 
 ```text
- margin / project                                 HEAD → working tree · 3 files · 2 open
-────────────────────────────────────────────────────────────────────────────────────────
- Changes  All       │ src/cache.rs              Diff  Split  File │ Comments      2 open
-                    │                                             │
- ▾ src              │       @@ -2,7 +2,8 @@ pub struct Cache;     │ c_01 src/cache.rs:5
-▌    cache.rs   M 2 │  4  4     pub fn get(&self, key: u32) {     │ Why the fallback?
-     client.rs    ? │  5    -       fetch(key)                    │
-     old.rs       D │▌    5 +       self.lookup(key)            ● │ c_02 src/cache.rs:6
-                    │       ▎ ▾ c_01  line 5                      │ Explain this chain.
-                    │       ▎   Why the fallback?                 │
-                    │     6 +           .unwrap_or_else(..)     ● │
-                    │       ▎ ▸ c_02  Explain this chain.         │
-                    │  6  7     }                                 │
-────────────────────────────────────────────────────────────────────────────────────────
-  c  Comment   v  Select   s  Diff/File   t  Split   /  Search   ?  Help   q  Quit
+ margin / project                                                    HEAD → working tree · 3 changed · 2 open
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Changes  All         │ src/cache.rs                           Diff  Split  File  │ Comments           2 open
+                      │                                                           │
+ ▾ src                │         @@ -2,7 +2,8 @@ pub struct Cache;                 │ c_01 src/cache.rs:5
+▌    cache.rs     M 2 │  4  4       pub fn get(&self, key: u32) {                 │ Why the fallback?
+     client.rs      ? │  5    -         fetch(key)                                │
+     old.rs         D │▌    5 +         self.lookup(key)                        ● │ c_02 src/cache.rs:6
+                      │       ▎ ▾ c_01  line 5                                    │ Explain this chain.
+                      │       ▎   Why the fallback?                               │
+                      │     6 +             .unwrap_or_else(..)                 ● │
+                      │       ▎ ▸ c_02  Explain this chain.                       │
+                      │  6  7       }                                             │
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  c  Comment   v  Select   z  Fold   Z  Fold all   s  Show file   t  Split   /  Search   ?  Help   q  Quit
 ```
-
-Margin is not an editor, a Git client or an AI assistant. The editor edits, the
-agent implements, Margin is the review layer between them.
 
 ## Workflow
 
@@ -37,18 +34,19 @@ agent implements, Margin is the review layer between them.
 4. Tell the agent to read the feedback. It runs `margin comments`.
 5. The agent addresses the feedback and runs `margin resolve <id>`.
 6. Reopen Margin to review the result. Comments follow their code when it
-   moves and are flagged as outdated when it is gone; they are never dropped.
+   moves. Margin keeps comments whose code disappears and marks them outdated.
 
 No agent integration is required beyond the CLI. See
 [docs/agents.md](docs/agents.md) for instructions you can give an agent.
 
 ## Install
 
-Margin needs Git on `PATH`. It runs on macOS and Linux.
+Margin runs on macOS and Linux. The Nix package includes Git. Other installs
+need Git on `PATH`.
 
 ```sh
-cargo install --path .        # from a checkout; needs Rust 1.89 or newer
-nix run .                     # with Nix flakes
+cargo install --locked --path .  # from a checkout with Rust 1.91 or newer
+nix run .                        # with Nix flakes
 ```
 
 Tagged releases publish prebuilt binaries for macOS and Linux (x86_64 and
@@ -58,8 +56,8 @@ arm64) on the GitHub releases page.
 
 ```sh
 margin                  # working tree relative to HEAD (staged, unstaged, untracked)
-margin main...HEAD      # merge base of main and HEAD, relative to HEAD
-margin HEAD~1..HEAD     # one revision relative to another
+margin main...HEAD      # changes from the merge base of main and HEAD to HEAD
+margin HEAD~1..HEAD     # changes from the previous commit to HEAD
 margin --source         # start with all files, showing whole files
 
 margin comments         # open comments as Markdown, for agents
@@ -88,10 +86,10 @@ Press `?` inside Margin for the full list, generated from your configuration.
 | | `E` | Open the project folder in your editor, or the file manager if none is set |
 | | `r` `?` `q` | Refresh, help, quit |
 | Files | `j` `k` | Move (previews the file) |
-| | `enter` | Open and focus the viewer; toggle a directory |
+| | `enter` | Open file in Viewer or toggle folder |
 | | `h` `l` | Collapse / expand |
-| | `f` | Toggle Changes / All Files |
-| | `/` | Fuzzy file search; `enter` opens the match |
+| | `f` | Switch between Changes and All |
+| | `/` | Search file paths and press `enter` to focus the match in Viewer |
 | | `c` | Comment on the selected file |
 | Viewer | `j` `k` `ctrl+d` `ctrl+u` `g` `G` | Move the cursor |
 | | `n` `N` | Next / previous change |
@@ -99,10 +97,10 @@ Press `?` inside Margin for the full list, generated from your configuration.
 | | `t` | Toggle the side-by-side diff; `h` `l` move between its sides |
 | | `v` | Start or cancel a range selection |
 | | `c` / `C` | Comment on the line or range / on the file |
-| | `enter` | Unfold hidden lines, or fold and unfold a comment |
-| | `z` / `Z` | Fold or unfold the comments on this line / in the file |
+| | `enter` | Expand hidden lines or toggle a comment |
+| | `z` / `Z` | Fold or expand the comments on this line / in the file |
 | | `c` `x` `d` | On a comment: edit, resolve or reopen, delete (asks first) |
-| | `/` | Search; `enter` goes to the next match, `esc` clears it |
+| | `/` | Search visible code. Use `up` and `down` to step through matching lines, `esc` to clear |
 | | `w` | Toggle line wrapping (`h` `l` scroll when it is off) |
 | Comments | `j` `k` | Select a comment and show its source |
 | | `enter` | Jump to it and focus the viewer |
@@ -114,17 +112,23 @@ Press `?` inside Margin for the full list, generated from your configuration.
 | | `esc` | Discard |
 
 Comments appear between the code lines they refer to, and you write them in the
-same place. Open comments start unfolded and resolved ones folded to a single
-row; nothing is hidden when an agent resolves a comment, so you can check the
-result and reopen it with `x`.
+same place. Open comments start expanded. Resolved comments fold to one row
+in the viewer. Press `a` in Comments to include them in the list, then `x`
+to reopen one.
 
 **Diff** shows only what changed in the review scope, with removed lines and a
-few lines of context; **Split** shows the same with the old file on the left and
-the new on the right; **File** shows the whole file as it is now. Files without
-changes only have the File view.
+few lines of context. **Split** puts the old version on the left and the new
+one on the right. It needs both versions and 60 columns in the viewer. When the
+viewer gets narrower, Margin shows Diff until Split fits again. **File** shows
+the whole file at the review target, or the base version for deleted files.
+Unchanged files only have the File view.
 
-The mouse works too: click to focus and select, click a comment to fold it,
-drag to select a range, drag a separator to resize a panel, scroll any panel.
+In Files, `M` means modified, `A` added, `D` deleted, `R` renamed, `T` a change
+of file type and `?` untracked. A number beside a file counts open comments.
+
+Click to focus and select. Click an inline comment to fold or expand it. Drag
+over code to select a range, drag a separator to resize a panel, or scroll
+over any panel.
 
 ## Configuration
 
@@ -141,7 +145,7 @@ file = ["zed", "{file}:{line}"]
 directory = ["zed", "{directory}"]
 
 [keybindings.viewer]
-next_hunk = ["]"]
+next_hunk = ["n", "ctrl+n"]
 ```
 
 Without an `[editor]` section Margin uses `$VISUAL` or `$EDITOR`. Every option,
@@ -150,9 +154,12 @@ keybinding and theme token is listed in
 
 ### Themes
 
-`terminal` (the default) uses only your terminal's own colours and background.
-Ten palettes are built in, five light and five dark, each derived from eight
-seed colours:
+The default `auto` theme paints a soft paper background. It picks `sora` for a
+light terminal and `yozora` for a dark one or when the terminal does not report
+its background. On 16-colour terminals it uses `terminal`, which keeps the
+terminal’s own background. You can also choose `terminal` explicitly.
+
+The ten paper palettes each use eight seed colours.
 
 `sora` `washi` `sakura` `fuji` `ruri` · `yozora` `sumi` `hisui` `shinonome` `yamabuki`
 
@@ -174,7 +181,8 @@ linked worktree deletes its review data.
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-scripts/pty-smoke.py        # drives the real binary in a pseudo-terminal
+cargo build --release && python3 scripts/pty-smoke.py target/release/margin
+nix build
 ```
 
 Known deviations from the 0.1 specification and remaining limitations are

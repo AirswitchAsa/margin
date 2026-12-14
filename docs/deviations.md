@@ -15,7 +15,8 @@ indented blocks, and control characters are replaced.
 uses `std::fs::File::lock` (stable since Rust 1.89) instead of `fs4`; the
 comment editor is a small built-in text area instead of `edtui`; `anyhow` is
 used for error context, `sha2` for content hashes and `terminal-colorsaurus`
-for reading the terminal's colours.
+for reading the terminal's colours. `tempfile` creates exclusive temporary
+files for atomic saves. The locked `notify` dependency requires Rust 1.91.
 
 **Collapsed, not expanded, directories are persisted (§14.3).** Directories
 start expanded, so `ui-state.json` stores the ones the user collapsed. The
@@ -24,7 +25,9 @@ information is equivalent.
 **Panel widths (§4.2, §15).** Unset widths follow the terminal (about 20% and
 25%). A width set in `config.toml` is used until a panel is resized with the
 mouse; after that the remembered width in `ui-state.json` wins. Panel
-visibility works the same way.
+visibility works the same way. Settings that match the configuration are
+omitted on the next save. Below 55 columns, opening the comment editor brings
+the viewer forward until the draft closes.
 
 **Comments are read and written inline (§7.2, §7.4, §11.6).** The
 specification asks for a gutter marker with an optional compact preview, a
@@ -41,17 +44,25 @@ request: `t` or the Split tab pairs removed lines with the lines that replace
 them. It needs 60 columns in the viewer and a file with both an old and a new
 version; otherwise the unified diff is shown.
 
-**Search (§11.4).** In the viewer `enter` moves to the next match and the
-prompt stays open; `esc` closes it and clears the highlights. `n` / `N` only
-step through changes.
+**Search (§11.4).** Viewer search covers visible code, skipping folded lines.
+`enter` and `down` advance to the next matching line. `up` goes back and
+`esc` closes the prompt and clears highlights. `n` and `N` step through changes.
+File search opens the match in Viewer. Comment search keeps the filter on
+`enter` until you clear it with `esc`.
 
 **Lines wrap by default (§15).** `wrap_lines` defaults to `true`.
 
-**The terminal theme asks the terminal for its colours (§16).** With the
-default theme Margin queries the terminal's background and foreground once at
-startup (OSC 10/11, through `terminal-colorsaurus`) to shade bars, hover and
-diff tints. Terminals that do not answer within 200 ms get the flat
-sixteen-colour look.
+**Automatic paper theme (§16).** The default changed from `terminal` to
+`auto` to keep contrast and shading consistent across terminal colour schemes.
+Margin asks for terminal colours once at startup (OSC 10/11, through
+`terminal-colorsaurus`). Like Convex, it chooses `sora` for a light background
+and `yozora` for a dark background or no reply within 200 ms. On 16-colour
+terminals it keeps the native colours. Explicit `terminal` still uses the
+terminal background, with shading only when the terminal answers.
+
+**Drafts and refresh.** Margin defers source refresh while a draft is open,
+then rescans after save or discard. A concurrent change to the same comment
+text blocks a stale edit or deletion. The unsaved draft remains in memory.
 
 **Extra default bindings (§11).** Beyond the specified tables: `enter` / `o`
 unfold hidden lines, `z` / `Z` fold comments, `t` toggles the side-by-side
@@ -80,16 +91,17 @@ out of band and was not transcribed, to avoid shipping an inexact copy.
   position, so they appear only in the Comments panel.
 - **Fold state is not saved.** Which comments were folded by hand is forgotten
   when Margin exits.
-- **Relocation is textual.** A comment is relocated only when its exact lines
-  are found once, or when surrounding context singles out one of several
-  copies. Anything else is marked outdated rather than guessed. Trailing
-  whitespace is ignored; other edits to the selected lines outdate the anchor.
+- **Relocation is textual.** Margin looks for the selected lines and uses
+  surrounding context to choose between duplicates. A previously confirmed
+  position breaks a tie between equally good
+  matches. Blank selections stay at the original position only. Trailing
+  whitespace is ignored. Other edits to the selection outdate the anchor.
 - **Renames** are followed when Git reports them for the review scope. A file
   renamed and heavily rewritten may be reported as a delete and an add, which
-  outdates its comments.
+  outdates its comments. File-level comments store only the latest path, so
+  they can lose track of a second rename before a commit.
 - **File watching** covers the whole worktree, including ignored directories;
-  events are debounced and each refresh is cheap. On Linux a very large tree
-  can exceed the inotify watch limit, in which case Margin says so and `r`
+  events are debounced. On Linux a very large tree can exceed the inotify watch limit, in which case Margin says so and `r`
   refreshes manually.
 - **Startup** runs the first Git scan before the first frame. On an 11,000-file
   repository this took about half a second; later refreshes run in the

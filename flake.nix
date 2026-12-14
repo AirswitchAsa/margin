@@ -23,6 +23,10 @@
           cargoLock.lockFile = ./Cargo.lock;
           # The test suite builds temporary repositories with the Git CLI.
           nativeCheckInputs = [ pkgs.git ];
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          postInstall = ''
+            wrapProgram "$out/bin/margin" --suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.git ]}
+          '';
           meta = {
             description = "Local-first terminal workspace for reviewing code and leaving feedback for coding agents";
             license = pkgs.lib.licenses.mit;
