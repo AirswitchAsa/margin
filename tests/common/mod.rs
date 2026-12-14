@@ -203,7 +203,7 @@ pub fn type_text(app: &mut App, text: &str) {
 
 /// Adds a comment through the interface at the viewer cursor.
 pub fn comment(app: &mut App, body: &str) {
-    press(app, &["c"]);
+    press(app, &["f"]);
     type_text(app, body);
     press(app, &["enter"]);
 }

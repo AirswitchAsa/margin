@@ -1,7 +1,7 @@
 use super::{fill, put, text};
 use crate::action::{Action, Context, KeyMap};
 use crate::app::{App, Level, Modal};
-use crate::document::{RowKind, ViewMode};
+use crate::document::RowKind;
 use crate::tui::layout::Focus;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -28,9 +28,7 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
                 Focus::Files => "Open",
                 Focus::Comments => "Keep filter",
             };
-            if search.target != Focus::Files || app.files.selected_node().is_some() {
-                hints.push((Confirm, confirm));
-            }
+            hints.push((Confirm, confirm));
             hints.extend([
                 (PreviousResult, "Previous"),
                 (NextResult, "Next"),
@@ -40,171 +38,223 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
         }
         Modal::None => {}
     }
-    match app.focus {
-        Focus::Files => {
-            let node = app.files.selected_node();
-            if let Some(node) = node {
-                hints.push((
-                    Select,
-                    if !node.is_dir {
-                        "Open"
-                    } else if node.expanded {
-                        "Collapse"
-                    } else {
-                        "Expand"
-                    },
-                ));
-            }
-            hints.extend([(ToggleScope, "Switch list"), (Search, "Search")]);
-            if node.is_some_and(|n| !n.is_dir) {
-                hints.extend([(FileComment, "Comment"), (OpenEditor, "Open editor")]);
-            }
-            hints.push((OpenProject, "Open folder"));
-        }
-        Focus::Comments => {
-            if let Some(comment) = app.selected_comment() {
-                if comment.is_outdated() {
-                    hints.push((Reattach, "Move"));
-                }
-                hints.extend([
-                    (Jump, "Jump"),
-                    (Edit, "Edit"),
-                    (
-                        ToggleResolution,
-                        if comment.is_open() {
-                            "Resolve"
-                        } else {
-                            "Reopen"
-                        },
-                    ),
-                    (Delete, "Delete"),
-                ]);
-                if !comment.is_outdated() {
-                    hints.push((Reattach, "Move"));
-                }
-            }
-            if !app.panel.filter.is_empty() && app.moving.is_none() {
-                hints.push((Cancel, "Clear filter"));
-            }
-            hints.extend([
-                (
-                    ToggleResolved,
-                    if app.panel.show_resolved {
-                        "Hide resolved"
-                    } else {
-                        "Show resolved"
-                    },
-                ),
-                (Search, "Search"),
-            ]);
-        }
-        Focus::Viewer => {
-            let view = &app.viewer;
-            let row = view.rows.get(view.cursor);
-            let markers = view.comments_at_cursor(app.panel.selected.as_deref());
-            let fold = |expanded| if expanded { "Fold" } else { "Expand" };
-            if let Some(comment) = &app.moving {
-                if view.data.is_some()
-                    && (comment.anchor.is_none()
-                        || view.selection.is_some()
-                        || row.is_some_and(|r| r.is_source()))
-                {
-                    hints.push((Reattach, "Attach here"));
-                }
-                hints.push((Cancel, "Cancel"));
-                if comment.anchor.is_some() && row.is_some_and(|r| r.is_source()) {
-                    hints.push((
-                        SelectRange,
-                        if view.selection.is_some() {
-                            "Deselect"
-                        } else {
-                            "Select"
-                        },
-                    ));
-                }
-                hints.push((FocusFiles, "Files"));
-            } else if view.selection.is_some() {
-                hints.extend([(AddComment, "Comment"), (SelectRange, "Deselect")]);
-            } else if let Some(marker) = markers
-                .first()
-                .filter(|_| view.comment_at_cursor().is_some() || !view.inline)
-            {
-                if view.inline {
-                    hints.push((ExpandContext, fold(view.is_expanded(marker))));
-                }
-                hints.extend([
-                    (AddComment, "Edit"),
-                    (
-                        ToggleResolution,
-                        if marker.resolved { "Reopen" } else { "Resolve" },
-                    ),
-                    (Delete, "Delete"),
-                ]);
-            } else if row.is_some_and(|r| r.is_source()) {
-                hints.extend([(AddComment, "Comment"), (SelectRange, "Select")]);
-                if !markers.is_empty() {
-                    hints.push((
-                        ToggleComment,
-                        fold(markers.iter().any(|m| view.is_expanded(m))),
-                    ));
-                }
-            } else if row.is_some_and(|r| matches!(r.kind, RowKind::Fold { .. })) {
-                hints.push((ExpandContext, "Expand"));
-            } else if view.entry.is_some() {
-                hints.push((FileComment, "Comment file"));
-            }
-            if view.inline && !view.markers.is_empty() {
-                hints.push((
-                    ToggleAllComments,
-                    if view.markers.iter().any(|m| view.is_expanded(m)) {
-                        "Fold all"
-                    } else {
-                        "Expand all"
-                    },
-                ));
-            }
-            if let Some(data) = &view.data {
-                if data.has_diff() {
-                    hints.push((
-                        ToggleSource,
-                        if view.mode == ViewMode::Diff {
-                            "Show file"
-                        } else if view.split
-                            && app.layout().viewer.is_some_and(|area| app.split_fits(area))
-                        {
-                            "Show split"
-                        } else {
-                            "Show diff"
-                        },
-                    ));
-                    if data.old.is_some() && data.new.is_some() {
-                        hints.push((
-                            ToggleSplit,
-                            if view.mode == ViewMode::Diff && view.split {
-                                "Unsplit"
-                            } else {
-                                "Split"
-                            },
-                        ));
-                    }
-                }
-                hints.extend([(Search, "Search"), (OpenEditor, "Open editor")]);
-            }
-            hints.push((OpenProject, "Open folder"));
-        }
-    }
-    if app.moving.is_some() && app.focus != Focus::Viewer {
-        hints.insert(0, (Cancel, "Cancel move"));
-    }
-    if app.show_files || app.show_comments {
-        let at = hints
-            .iter()
-            .position(|(action, _)| matches!(action, OpenEditor | OpenProject))
-            .unwrap_or(hints.len());
-        hints.insert(at, (FocusNext, "Next panel"));
-    }
-    hints.extend([(Help, "Help"), (Quit, "Quit")]);
     hints
+}
+
+fn panel_footer(app: &App, area: Rect, buf: &mut Buffer) {
+    use Action::*;
+    let focus = app.focus;
+    let context = app.context();
+    let view = &app.viewer;
+    let node = app.files.selected_node();
+    let row = view.rows.get(view.cursor);
+    let source = row.is_some_and(|row| row.is_source());
+    let selected = view.selection.is_some();
+    let markers = view.comments_at_cursor(app.panel.selected.as_deref());
+    let marker = markers
+        .first()
+        .filter(|_| view.comment_at_cursor().is_some() || !view.inline);
+    let comment = app.selected_comment();
+    let moving = app.moving.as_ref();
+    let viewer = focus == Focus::Viewer;
+    let files = focus == Focus::Files;
+    let comments = focus == Focus::Comments;
+    let placed =
+        view.data.is_some() && moving.is_some_and(|c| c.anchor.is_none() || selected || source);
+    let (comment_action, comment_label, can_comment) = match focus {
+        Focus::Files => (FileComment, "Comment", node.is_some_and(|n| !n.is_dir)),
+        Focus::Viewer => (
+            AddComment,
+            if marker.is_some() && !selected {
+                "Edit"
+            } else {
+                "Comment"
+            },
+            selected || marker.is_some() || source,
+        ),
+        Focus::Comments => (Edit, "Edit", comment.is_some()),
+    };
+    let (enter_action, enter_label, can_enter) = match focus {
+        Focus::Files => (
+            Select,
+            match node {
+                Some(n) if n.is_dir && n.expanded => "Collapse",
+                Some(n) if n.is_dir => "Expand",
+                _ => "Open",
+            },
+            node.is_some(),
+        ),
+        Focus::Viewer => (
+            ExpandContext,
+            if marker.is_some_and(|m| view.is_expanded(m)) {
+                "Fold"
+            } else {
+                "Expand"
+            },
+            row.is_some_and(|r| matches!(r.kind, RowKind::Fold { .. }))
+                || view.comment_at_cursor().is_some(),
+        ),
+        Focus::Comments => (Jump, "Jump", comment.is_some()),
+    };
+    let resolved = if comments {
+        comment.map(|c| !c.is_open())
+    } else {
+        marker.map(|m| m.resolved)
+    };
+    let review_context = if comments {
+        Context::Comments
+    } else {
+        Context::Viewer
+    };
+    let tabs = if files { ToggleScope } else { NextView };
+    let slots = [
+        (13, context, comment_action, comment_label, can_comment),
+        (12, context, Search, "Search", true),
+        (
+            13,
+            Context::Viewer,
+            SelectRange,
+            if selected { "Deselect" } else { "Select" },
+            viewer && (selected || source),
+        ),
+        (
+            18,
+            if files {
+                Context::Files
+            } else {
+                Context::Viewer
+            },
+            tabs,
+            "Cycle tabs",
+            files || viewer && view.data.as_ref().is_some_and(|d| d.has_diff()),
+        ),
+        (17, context, enter_action, enter_label, can_enter),
+        (
+            17,
+            review_context,
+            Reattach,
+            if moving.is_some() {
+                "Attach here"
+            } else {
+                "Move"
+            },
+            comments && comment.is_some() || viewer && placed,
+        ),
+        (
+            19,
+            Context::Comments,
+            ToggleResolved,
+            if app.panel.show_resolved {
+                "Hide resolved"
+            } else {
+                "Show resolved"
+            },
+            comments,
+        ),
+        (
+            14,
+            review_context,
+            ToggleResolution,
+            if resolved == Some(true) {
+                "Reopen"
+            } else {
+                "Resolve"
+            },
+            !files && resolved.is_some(),
+        ),
+        (
+            13,
+            review_context,
+            Delete,
+            "Delete",
+            !files && resolved.is_some(),
+        ),
+        (
+            17,
+            context,
+            OpenEditor,
+            "Open editor",
+            if files {
+                node.is_some_and(|n| !n.is_dir)
+            } else {
+                view.entry.is_some()
+            },
+        ),
+        (
+            16,
+            Context::Viewer,
+            FileComment,
+            "Comment file",
+            viewer && view.entry.is_some(),
+        ),
+        (
+            16,
+            context,
+            Cancel,
+            "Cancel",
+            moving.is_some()
+                || selected
+                || comments && !app.panel.filter.is_empty()
+                || viewer && view.inline && markers.iter().any(|m| view.is_expanded(m)),
+        ),
+    ];
+    let pinned = area.right().saturating_sub(20).max(area.x);
+    let mut x = area.x + 1;
+    for (width, binding_context, action, label, active) in slots {
+        if x + width > pinned {
+            break;
+        }
+        if let Some(key) = app.keymap.hint(binding_context, action) {
+            let cell = Rect::new(x, area.y, width, 1);
+            draw_hint(app, cell, &key, label, active, buf);
+        }
+        x += width;
+    }
+    for (offset, action, label) in [(0, Help, "Help"), (10, Quit, "Quit")] {
+        if let Some(key) = app.keymap.hint(context, action) {
+            draw_hint(
+                app,
+                Rect::new(pinned + offset, area.y, 10, 1).intersection(area),
+                &key,
+                label,
+                true,
+                buf,
+            );
+        }
+    }
+}
+
+fn draw_hint(app: &App, cell: Rect, key: &str, label: &str, active: bool, buf: &mut Buffer) {
+    let theme = &app.theme;
+    let label_style = Style::new().fg(theme.foreground);
+    let key_style = if active {
+        Style::new()
+            .fg(theme.foreground)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(theme.muted).add_modifier(Modifier::DIM)
+    };
+    let badge = if cell.width < 10 {
+        key.to_owned()
+    } else {
+        format!(" {key} ")
+    };
+    let end = put(buf, cell, cell.x, cell.y, &badge, key_style);
+    if active {
+        fill(
+            buf,
+            Rect::new(cell.x, cell.y, end.saturating_sub(cell.x), 1),
+            theme.cursor,
+        );
+    }
+    put(
+        buf,
+        cell,
+        end + 1,
+        cell.y,
+        label,
+        if active { label_style } else { key_style },
+    );
 }
 
 /// Draws the footer and returns the cursor position of a text prompt.
@@ -235,16 +285,28 @@ pub(super) fn footer(app: &App, area: Rect, buf: &mut Buffer) -> Option<(u16, u1
         }
         (None, None) => (String::new(), muted),
     };
-    let status = if matches!(
-        app.modal,
-        Modal::ConfirmDelete { .. } | Modal::Help { .. } | Modal::Search(_)
-    ) {
-        String::new()
-    } else {
-        text::truncate(&status, area.width as usize / 2)
+    let status_width = match app.modal {
+        Modal::None => area.width.saturating_sub(132).min(14),
+        Modal::Editor(_) => area.width / 3,
+        _ => 0,
     };
-    let status_x = (area.x + area.width).saturating_sub(text::width(&status) as u16 + 1);
-    put(buf, area, status_x, area.y, &status, status_style);
+    let status_x = area.right().saturating_sub(status_width);
+    if status_width > 0 || matches!(app.modal, Modal::None) && !status.is_empty() {
+        if text::width(&status) >= status_width as usize && area.y > buf.area.y + 1 {
+            let band = Rect::new(area.x, area.y - 1, area.width, 1);
+            let message = text::truncate(&status, area.width.saturating_sub(2) as usize);
+            put(
+                buf,
+                band,
+                band.x + 1,
+                band.y,
+                &format!(" {message} "),
+                status_style,
+            );
+        } else {
+            put(buf, area, status_x, area.y, &status, status_style);
+        }
+    }
     let left = Rect::new(
         area.x,
         area.y,
@@ -252,18 +314,24 @@ pub(super) fn footer(app: &App, area: Rect, buf: &mut Buffer) -> Option<(u16, u1
         area.height,
     );
 
+    if matches!(app.modal, Modal::None) {
+        panel_footer(app, left, buf);
+        return None;
+    }
+
     let mut x = area.x + 1;
     let mut cursor = None;
     match &app.modal {
         Modal::Search(search) => {
             x = put(buf, left, x, area.y, "/", Style::new().fg(theme.focus));
+            let query_end = left.x + (left.width / 4).max(3);
             let query = text::truncate_left(
                 &text::label(&search.query),
-                (left.width as usize / 2).max(4),
+                query_end.saturating_sub(x + 1) as usize,
             );
             x = put(buf, left, x, area.y, &query, strong);
             cursor = Some((x, area.y));
-            x += 2;
+            x = query_end;
             if let (Focus::Viewer, Some((at, total))) = (search.target, app.viewer.match_position())
             {
                 let count = if total == 0 {
@@ -271,8 +339,9 @@ pub(super) fn footer(app: &App, area: Rect, buf: &mut Buffer) -> Option<(u16, u1
                 } else {
                     format!("{at}/{total}")
                 };
-                x = put(buf, left, x, area.y, &count, muted) + 2;
+                put(buf, left, x, area.y, &count, muted);
             }
+            x += 12;
         }
         Modal::ConfirmDelete { id, .. } => {
             let prompt = if area.width >= 70 {
@@ -293,14 +362,10 @@ pub(super) fn footer(app: &App, area: Rect, buf: &mut Buffer) -> Option<(u16, u1
     }
     let context = app.context();
     let mut keys: Vec<(String, &str)> = Vec::new();
-    let mut pinned = 0;
     for (action, label) in hints(app) {
         let Some(key) = app.keymap.hint(context, action) else {
             continue;
         };
-        if matches!(action, Action::Quit | Action::Help) && app.moving.is_none() {
-            pinned += 1;
-        }
         if let Some((existing, _)) = keys.iter_mut().find(|(_, other)| *other == label) {
             existing.push('/');
             existing.push_str(&key);
@@ -308,48 +373,19 @@ pub(super) fn footer(app: &App, area: Rect, buf: &mut Buffer) -> Option<(u16, u1
             keys.push((key, label));
         }
     }
-    let hints = &keys;
     let compact = area.width < 55;
-    let needed = |(key, label): &(String, &str)| {
-        text::width(key) + text::width(label) + if compact { 3 } else { 5 }
-    };
-    let end = (left.x + left.width) as usize + 2;
-    let reserved: usize = hints[hints.len() - pinned..].iter().map(needed).sum();
-    let mut shown = Vec::new();
-    let mut used = x as usize;
-    for (index, hint) in hints.iter().enumerate() {
-        let pin = index >= hints.len() - pinned;
-        let budget = if pin {
-            end
-        } else {
-            end.saturating_sub(reserved)
-        };
-        if used + needed(hint) > budget {
+    let slot: u16 = if compact { 13 } else { 20 };
+    for (index, (key, label)) in keys.iter().enumerate() {
+        let start = x.saturating_add(index as u16 * slot);
+        let width = slot;
+        let cell = Rect::new(start, area.y, width, 1).intersection(left);
+        if cell.width < 3 {
             continue;
         }
-        used += needed(hint);
-        shown.push(hint);
-    }
-    for (key, label) in shown {
-        let key = if compact {
-            key.to_owned()
-        } else {
-            format!(" {key} ")
-        };
-        let key_end = put(
-            buf,
-            left,
-            x,
-            area.y,
-            &key,
-            strong.add_modifier(Modifier::BOLD),
-        );
-        fill(
-            buf,
-            Rect::new(x, area.y, key_end.saturating_sub(x), 1),
-            theme.cursor,
-        );
-        x = put(buf, left, key_end + 1, area.y, label, muted) + 2;
+        let active = !(matches!(&app.modal, Modal::Search(search) if search.target == Focus::Files)
+            && *label == "Open"
+            && app.files.selected_node().is_none());
+        draw_hint(app, cell, key, label, active, buf);
     }
     cursor
 }

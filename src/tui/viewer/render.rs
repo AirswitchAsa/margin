@@ -530,7 +530,7 @@ impl View<'_> {
     /// Left edge and background shared by comment blocks and the editor.
     fn block(&self, m: &Metrics, rect: Rect, background: Color, edge: Color, buf: &mut Buffer) {
         let x = m.block_x.saturating_sub(2);
-        let width = (rect.x + rect.width).saturating_sub(x + 1);
+        let width = (rect.x + rect.width).saturating_sub(x);
         fill(buf, Rect::new(x, rect.y, width, rect.height), background);
         for line in 0..rect.height {
             put(buf, rect, x, rect.y + line, "▎", Style::new().fg(edge));
@@ -618,7 +618,7 @@ impl View<'_> {
         let background = theme.cursor;
         self.block(m, rect, background, theme.focus, buf);
         self.bar(rect.x, rect, buf);
-        let x = m.block_x;
+        let x = m.block_x + 2;
         let clip = Rect::new(
             x,
             rect.y,

@@ -784,17 +784,19 @@ impl App {
     }
 
     fn cycle_focus(&mut self, step: isize) {
-        let mut order = Vec::new();
-        if self.show_files {
-            order.push(Focus::Files);
-        }
-        order.push(Focus::Viewer);
-        if self.show_comments {
-            order.push(Focus::Comments);
-        }
-        let at = order.iter().position(|f| *f == self.focus).unwrap_or(0) as isize;
-        let next = (at + step).rem_euclid(order.len() as isize) as usize;
-        self.set_focus(order[next]);
+        let next = match (self.focus, step) {
+            (Focus::Comments, -1) | (Focus::Files, 1) => Focus::Viewer,
+            (Focus::Viewer, -1) => {
+                self.show_files = true;
+                Focus::Files
+            }
+            (Focus::Viewer, 1) => {
+                self.show_comments = true;
+                Focus::Comments
+            }
+            _ => return,
+        };
+        self.set_focus(next);
     }
 
     fn cancel(&mut self) {
@@ -804,6 +806,17 @@ impl App {
             return;
         }
         match self.focus {
+            Focus::Viewer if self.viewer.selection.is_none() && self.viewer.inline => {
+                for id in self.comments_at_cursor() {
+                    if self
+                        .viewer
+                        .marker(&id)
+                        .is_some_and(|marker| self.viewer.is_expanded(marker))
+                    {
+                        self.viewer.set_expanded(&id, false);
+                    }
+                }
+            }
             Focus::Viewer | Focus::Files => self.viewer.selection = None,
             Focus::Comments => {
                 self.panel.filter.clear();
@@ -954,6 +967,31 @@ impl App {
                 Some(path) => return self.begin_file_comment(&path),
                 None => self.warn("No file is open"),
             },
+            Action::NextView => {
+                if self
+                    .viewer
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data.has_diff())
+                {
+                    match self.viewer.mode {
+                        ViewMode::Source => {
+                            self.viewer.set_mode(ViewMode::Diff);
+                            self.set_split(false);
+                        }
+                        ViewMode::Diff
+                            if !self.viewer.split
+                                && self
+                                    .layout()
+                                    .viewer
+                                    .is_some_and(|area| self.split_fits(area)) =>
+                        {
+                            self.set_split(true)
+                        }
+                        ViewMode::Diff => self.viewer.set_mode(ViewMode::Source),
+                    }
+                }
+            }
             Action::ToggleSource => {
                 let has_diff = self.viewer.data.as_ref().is_some_and(|d| d.has_diff());
                 match self.viewer.mode {

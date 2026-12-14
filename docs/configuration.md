@@ -123,19 +123,19 @@ actions in the same context is an error; rebind or disable one of them.
 
 | Action | Default | |
 |---|---|---|
-| `focus_next` | `tab` | Focus next panel |
-| `focus_previous` | `shift+tab` | Focus previous panel |
+| `focus_next` | `right` | Focus the panel to the right, reopening it if hidden |
+| `focus_previous` | `left` | Focus the panel to the left, reopening it if hidden |
 | `focus_files` | `1` | Focus Files (reopens it if hidden) |
 | `focus_viewer` | `2` | Focus Viewer |
 | `focus_comments` | `3` | Focus Comments (reopens it if hidden) |
 | `toggle_files` | `[` | Toggle Files panel |
 | `toggle_comments` | `]` | Toggle Comments panel |
 | `open_editor` | `e` | Open current file in editor |
-| `open_project` | `shift+e` | Open the project folder in the editor or file manager |
+| `open_project` | `shift+e` | Open the project root in the editor or file manager |
 | `refresh` | `r` | Refresh |
 | `help` | `?` | Show help |
 | `quit` | `q`, `ctrl+c` | Quit |
-| `cancel` | `esc` | Cancel selection, search or filter |
+| `cancel` | `esc` | Cancel selection, search or filter, or fold inline comments at the cursor |
 
 ### `files`
 
@@ -143,12 +143,12 @@ actions in the same context is an error; rebind or disable one of them.
 |---|---|---|
 | `move_down` | `j`, `down` | Move down |
 | `move_up` | `k`, `up` | Move up |
-| `expand` | `l`, `right` | Expand folder or move to first child |
-| `collapse` | `h`, `left` | Collapse folder or move to parent |
+| `expand` | unbound | Expand folder or move to first child |
+| `collapse` | unbound | Collapse folder or move to parent |
 | `select` | `enter` | Open file in Viewer or toggle folder |
-| `toggle_scope` | `f` | Switch between Changes and All |
+| `toggle_scope` | `tab` | Cycle tabs (Changes / All) |
 | `search` | `/` | Fuzzy file search |
-| `add_comment` | `c` | Comment on the selected file |
+| `add_comment` | `f` | Comment on the selected file |
 | `page_down` | `ctrl+d`, `pagedown` | Half page down |
 | `page_up` | `ctrl+u`, `pageup` | Half page up |
 | `top` | `g`, `home` | Jump to first |
@@ -160,18 +160,19 @@ actions in the same context is an error; rebind or disable one of them.
 |---|---|---|
 | `move_down` | `j`, `down` | Move cursor down |
 | `move_up` | `k`, `up` | Move cursor up |
-| `scroll_left` | `h`, `left` | Scroll left or choose the old side in Split |
-| `scroll_right` | `l`, `right` | Scroll right or choose the new side in Split |
+| `scroll_left` | `alt+left` | Scroll left or choose the old side in Split |
+| `scroll_right` | `alt+right` | Scroll right or choose the new side in Split |
 | `half_page_down` | `ctrl+d`, `pagedown` | Half page down |
 | `half_page_up` | `ctrl+u`, `pageup` | Half page up |
 | `top` | `g`, `home` | Jump to beginning |
 | `bottom` | `shift+g`, `end` | Jump to end |
 | `next_hunk` | `n` | Next change |
 | `previous_hunk` | `shift+n` | Previous change |
-| `select_range` | `v` | Toggle range selection |
-| `add_comment` | `c` | Comment on the line or selection; on a comment, edit it |
-| `file_comment` | `shift+c` | Comment on the whole file |
+| `select_range` | `d` | Toggle range selection |
+| `add_comment` | `f` | Comment on the line or selection; on a comment, edit it |
+| `file_comment` | `shift+f` | Comment on the whole file |
 | `reattach` | `m` | Attach the comment here after starting a move in Comments |
+| `next_view` | `tab` | Cycle tabs (available Diff / Split / File views) |
 | `toggle_source` | `s` | Switch between Diff and File |
 | `toggle_split` | `t` | Switch between Split and Diff |
 | `search` | `/` | Search code |
@@ -179,7 +180,7 @@ actions in the same context is an error; rebind or disable one of them.
 | `toggle_comment` | `z` | Fold or expand the comments on this line |
 | `toggle_all_comments` | `shift+z` | Fold or expand every comment in the file |
 | `toggle_resolution` | `x` | Resolve or reopen the comment here |
-| `delete` | `d` | Delete the comment here (asks first) |
+| `delete` | `shift+d` | Delete the comment here (asks first) |
 | `toggle_wrap` | `w` | Toggle line wrapping |
 
 ### `comments`
@@ -190,8 +191,8 @@ actions in the same context is an error; rebind or disable one of them.
 | `move_up` | `k`, `up` | Select previous comment |
 | `jump` | `enter` | Jump to comment and focus Viewer |
 | `reattach` | `m` | Start moving the selected comment. Press `esc` to cancel |
-| `edit` | `c` | Edit selected comment |
-| `delete` | `d` | Delete selected comment (asks first) |
+| `edit` | `f` | Edit selected comment |
+| `delete` | `shift+d` | Delete selected comment (asks first) |
 | `toggle_resolution` | `x` | Resolve or reopen |
 | `toggle_resolved` | `a` | Show or hide resolved comments |
 | `search` | `/` | Search comments |

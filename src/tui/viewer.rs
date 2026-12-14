@@ -918,8 +918,8 @@ pub fn metrics(state: &ViewerState, area: Rect, line_numbers: bool) -> Metrics {
         gutter: gutter as u16,
         code_width: (pane_width as usize).saturating_sub(gutter + 3).max(1),
         pane_width,
-        block_x: area.x + gutter as u16,
-        block_width: (area.width as usize).saturating_sub(gutter + 3).max(4),
+        block_x: area.x + 2,
+        block_width: (area.width as usize).saturating_sub(3),
     }
 }
 

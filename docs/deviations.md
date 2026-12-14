@@ -72,7 +72,7 @@ body, creation time and resolution.
 
 **Extra default bindings (§11).** Beyond the specified tables: `enter` / `o`
 unfold hidden lines, `z` / `Z` fold comments, `t` toggles the side-by-side
-diff, `w` toggles wrapping, `C` and Files `c` create file comments, `x` and `d`
+diff, `w` toggles wrapping, `F` and Files `f` create file comments, `x` and `D`
 act on the comment under the viewer cursor, and paging and `g` / `G` work in
 Files. Moving the Files cursor previews the file; `enter` additionally focuses
 the viewer.

@@ -9,9 +9,9 @@ fn reviewed() -> Fixture {
     let mut app = fixture.app();
     press(&mut app, &["j"]);
     comment(&mut app, "Can we avoid the fallback?");
-    press(&mut app, &["v", "j"]);
+    press(&mut app, &["d", "j"]);
     comment(&mut app, "Explain this chain.\nIt is hard to follow.");
-    press(&mut app, &["shift+c"]);
+    press(&mut app, &["shift+f"]);
     common::type_text(&mut app, "File-level thought");
     press(&mut app, &["ctrl+s"]);
     assert_eq!(app.comments.len(), 3);
@@ -160,7 +160,7 @@ fn exports_reflect_source_changes_made_after_the_review() {
 fn comments_can_be_filtered_by_file_and_session() {
     let fixture = reviewed();
     let mut app = fixture.app();
-    press(&mut app, &["1", "f"]);
+    press(&mut app, &["1", "tab"]);
     app.open_path("README.md", None, None);
     press(&mut app, &["2"]);
     comment(&mut app, "Readme note");

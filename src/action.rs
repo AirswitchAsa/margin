@@ -88,6 +88,7 @@ pub enum Action {
     NextHunk,
     PreviousHunk,
     SelectRange,
+    NextView,
     ToggleSource,
     ExpandContext,
     ToggleWrap,
@@ -139,14 +140,14 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         C::Global,
         "focus_next",
         A::FocusNext,
-        &["tab"],
+        &["right"],
         "Focus next panel",
     ),
     bind(
         C::Global,
         "focus_previous",
         A::FocusPrevious,
-        &["shift+tab"],
+        &["left"],
         "Focus previous panel",
     ),
     bind(
@@ -196,7 +197,7 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         "open_project",
         A::OpenProject,
         &["shift+e"],
-        "Open project folder",
+        "Open project root",
     ),
     bind(C::Global, "refresh", A::Refresh, &["r"], "Refresh"),
     bind(C::Global, "help", A::Help, &["?"], "Show help"),
@@ -206,7 +207,7 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         "cancel",
         A::Cancel,
         &["esc"],
-        "Clear selection or comment filter",
+        "Clear selection, fold inline comments or clear the comment filter",
     ),
     bind(
         C::Files,
@@ -220,14 +221,14 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         C::Files,
         "expand",
         A::Expand,
-        &["l", "right"],
+        &[],
         "Expand folder or move to first child",
     ),
     bind(
         C::Files,
         "collapse",
         A::Collapse,
-        &["h", "left"],
+        &[],
         "Collapse folder or move to parent",
     ),
     bind(
@@ -241,15 +242,15 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         C::Files,
         "toggle_scope",
         A::ToggleScope,
-        &["f"],
-        "Switch between Changes and All",
+        &["tab"],
+        "Cycle tabs",
     ),
     bind(C::Files, "search", A::Search, &["/"], "Search file paths"),
     bind(
         C::Files,
         "add_comment",
         A::FileComment,
-        &["c"],
+        &["f"],
         "Comment on the selected file",
     ),
     bind(
@@ -292,14 +293,14 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         C::Viewer,
         "scroll_left",
         A::ScrollLeft,
-        &["h", "left"],
+        &["alt+left"],
         "Scroll left or choose the old side in Split",
     ),
     bind(
         C::Viewer,
         "scroll_right",
         A::ScrollRight,
-        &["l", "right"],
+        &["alt+right"],
         "Scroll right or choose the new side in Split",
     ),
     bind(
@@ -342,23 +343,24 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         C::Viewer,
         "select_range",
         A::SelectRange,
-        &["v"],
+        &["d"],
         "Toggle range selection",
     ),
     bind(
         C::Viewer,
         "add_comment",
         A::AddComment,
-        &["c"],
+        &["f"],
         "Comment on code or edit a comment",
     ),
     bind(
         C::Viewer,
         "file_comment",
         A::FileComment,
-        &["shift+c"],
+        &["shift+f"],
         "Comment on the whole file",
     ),
+    bind(C::Viewer, "next_view", A::NextView, &["tab"], "Cycle tabs"),
     bind(
         C::Viewer,
         "toggle_source",
@@ -413,7 +415,7 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         C::Viewer,
         "delete",
         A::Delete,
-        &["d"],
+        &["shift+d"],
         "Delete the comment here",
     ),
     bind(
@@ -448,14 +450,14 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         C::Comments,
         "edit",
         A::Edit,
-        &["c"],
+        &["f"],
         "Edit selected comment",
     ),
     bind(
         C::Comments,
         "delete",
         A::Delete,
-        &["d"],
+        &["shift+d"],
         "Delete selected comment",
     ),
     bind(
@@ -843,9 +845,9 @@ mod tests {
             Some(Action::MoveDown)
         );
         assert_eq!(map.resolve(Context::Viewer, key("q")), Some(Action::Quit));
-        assert_eq!(map.resolve(Context::Comments, key("c")), Some(Action::Edit));
+        assert_eq!(map.resolve(Context::Comments, key("f")), Some(Action::Edit));
         assert_eq!(
-            map.resolve(Context::Files, key("c")),
+            map.resolve(Context::Files, key("f")),
             Some(Action::FileComment)
         );
         assert_eq!(map.resolve(Context::CommentEditor, key("q")), None);

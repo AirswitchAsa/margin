@@ -29,7 +29,7 @@ plain CLI.
 
 1. An agent changes code in a repository.
 2. Run `margin` in that worktree and read the changes.
-3. Press `c` on a line (or `v` to select a range first) and write a comment.
+3. Press `f` on a line (or `d` to select a range first) and write a comment.
    Comments are saved the moment you submit them.
 4. Tell the agent to read the feedback. It runs `margin comments`.
 5. The agent addresses the feedback and runs `margin resolve <id>`.
@@ -79,32 +79,33 @@ Press `?` inside Margin for the full list, generated from your configuration.
 
 | Where | Key | Action |
 |---|---|---|
-| Anywhere | `tab` / `shift+tab` | Focus next / previous panel |
+| Anywhere | `←` / `→` | Focus the panel to the left / right, reopening it if hidden |
 | | `1` `2` `3` | Focus Files / Viewer / Comments |
 | | `[` `]` | Toggle Files / Comments panel |
 | | `e` | Open the current file in your editor |
-| | `E` | Open the project folder in your editor, or the file manager if none is set |
+| | `E` | Open the project root in your editor, or the file manager if none is set |
 | | `r` `?` `q` | Refresh, help, quit |
 | Files | `j` `k` | Move (previews the file) |
 | | `enter` | Open file in Viewer or toggle folder |
-| | `h` `l` | Collapse / expand |
-| | `f` | Switch between Changes and All |
+| | `tab` | Cycle tabs (Changes / All) |
 | | `/` | Search file paths and press `enter` to focus the match in Viewer |
-| | `c` | Comment on the selected file |
+| | `f` | Comment on the selected file |
 | Viewer | `j` `k` `ctrl+d` `ctrl+u` `g` `G` | Move the cursor |
 | | `n` `N` | Next / previous change |
+| | `tab` | Cycle tabs (available Diff / Split / File views) |
 | | `s` | Switch between the diff and the whole file |
-| | `t` | Toggle the side-by-side diff; `h` `l` move between its sides |
-| | `v` | Start or cancel a range selection |
-| | `c` / `C` | Comment on the line or range / on the file |
+| | `t` | Toggle the side-by-side diff; `alt+left` / `alt+right` move between its sides |
+| | `d` | Start or cancel a range selection |
+| | `esc` | Clear the selection or fold expanded comments at the cursor |
+| | `f` / `F` | Comment on the line or range / on the file |
 | | `enter` | Expand hidden lines or toggle a comment |
 | | `z` / `Z` | Fold or expand the comments on this line / in the file |
-| | `c` `x` `d` | On a comment: edit, resolve or reopen, delete (asks first) |
+| | `f` `x` `D` | On a comment: edit, resolve or reopen, delete (asks first) |
 | | `/` | Search visible code. Use `up` and `down` to step through matching lines, `esc` to clear |
-| | `w` | Toggle line wrapping (`h` `l` scroll when it is off) |
+| | `w` | Toggle line wrapping (`alt+left` / `alt+right` scroll when it is off) |
 | Comments | `j` `k` | Select a comment and show its source |
 | | `enter` | Jump to it and focus the viewer |
-| | `c` `d` `x` | Edit, delete (asks first), resolve or reopen |
+| | `f` `D` `x` | Edit, delete (asks first), resolve or reopen |
 | | `m` | Move a comment, then press `m` in Viewer to attach it |
 | | `a` | Show or hide resolved comments |
 | | `/` | Filter comments; `esc` clears the filter |
@@ -121,7 +122,7 @@ Margin follows renames reported by Git, including several moves before a
 commit. When two copies of the same code match equally well, the comment
 stays visible in Comments as **outdated**. To reconnect it, select it there
 and press `m`. Navigate to the right file and line, optionally select a range
-with `v`, then press `m` in Viewer. Press `esc` to cancel. A file comment
+with `d`, then press `m` in Viewer. Press `esc` to cancel. A file comment
 moves to the whole file. Moving keeps the comment ID, text and resolution.
 
 **Diff** shows only what changed in the review scope, with removed lines and a
