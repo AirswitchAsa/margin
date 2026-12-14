@@ -164,7 +164,7 @@ Rules that keep the structure intact whatever the content is:
 | `comments[].kind` | `range` or `file` |
 | `comments[].status` | `open` or `resolved` |
 | `comments[].anchor` | `null` for file-level comments |
-| `anchor.side` | `new` (target content) or `old` (base content, for removed lines) |
+| `anchor.side` | `new` (target content) or `old` (base content, including unchanged lines on the left in Split) |
 | `anchor.status` | `exact`, `relocated` or `outdated`; independent of `status` |
 | `anchor.original` | Where the comment was created; never rewritten |
 | `original.contentHash` | SHA-256 of the file the comment was made on |

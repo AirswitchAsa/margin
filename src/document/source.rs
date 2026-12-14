@@ -429,8 +429,14 @@ mod tests {
     fn old_lines_map_to_new_lines_through_hunks() {
         let data = data();
         assert_eq!(data.old_to_new(5), 5);
+        assert_eq!(data.old_to_new(11), 12);
         assert_eq!(data.old_to_new(12), 13);
         assert_eq!(data.old_to_new(20), 20);
+        let mut data = data;
+        data.hunks = parse_unified("@@ -1,5 +1,4 @@\n before\n-a\n-b\n-c\n+A\n+B\n after\n").hunks;
+        assert_eq!(data.old_to_new(3), 3);
+        assert_eq!(data.old_to_new(4), 3);
+        assert_eq!(data.old_to_new(5), 4);
     }
 
     #[test]

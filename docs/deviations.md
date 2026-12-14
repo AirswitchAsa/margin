@@ -86,23 +86,23 @@ out of band and was not transcribed, to avoid shipping an inexact copy.
 - **Reattaching anchors.** An outdated comment cannot be re-pointed at new code
   from the interface. Delete it and comment again, or edit the code back.
 - **Comments that have no line on screen.** Comments on removed lines are
-  shown in the diff but not in the whole-file view, and comments inside folded
-  lines are counted on the fold instead of shown. Outdated comments have no
+  shown in the diff. File view shows comments for the version on screen.
+  Comments inside folded lines are counted on the fold instead of shown. Outdated comments have no
   position, so they appear only in the Comments panel.
 - **Fold state is not saved.** Which comments were folded by hand is forgotten
   when Margin exits.
 - **Relocation is textual.** Margin looks for the selected lines and uses
   surrounding context to choose between duplicates. A previously confirmed
-  position breaks a tie between equally good
-  matches. Blank selections stay at the original position only. Trailing
+  position breaks a tie between equally good matches. Blank selections
+  stay at the original position only. Trailing
   whitespace is ignored. Other edits to the selection outdate the anchor.
 - **Renames** are followed when Git reports them for the review scope. A file
   renamed and heavily rewritten may be reported as a delete and an add, which
   outdates its comments. File-level comments store only the latest path, so
   they can lose track of a second rename before a commit.
 - **File watching** covers the whole worktree, including ignored directories;
-  events are debounced. On Linux a very large tree can exceed the inotify watch limit, in which case Margin says so and `r`
-  refreshes manually.
+  events are debounced. On Linux a very large tree can exceed the inotify
+  watch limit, in which case Margin says so and `r` refreshes manually.
 - **Startup** runs the first Git scan before the first frame. On an 11,000-file
   repository this took about half a second; later refreshes run in the
   background.

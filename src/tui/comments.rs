@@ -1,7 +1,7 @@
 use super::text;
 use super::theme::Theme;
 use super::{Attention, bar, fill, put};
-use crate::review::{AnchorStatus, Comment};
+use crate::review::{AnchorStatus, Comment, Side};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -92,6 +92,9 @@ pub fn lines(
             tag("resolved".to_owned(), Style::new().fg(theme.success));
         }
         if let Some(anchor) = &comment.anchor {
+            if anchor.side == Side::Old {
+                tag("old side".to_owned(), muted);
+            }
             match anchor.status {
                 AnchorStatus::Exact => {}
                 AnchorStatus::Relocated => tag(

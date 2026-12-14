@@ -304,10 +304,7 @@ fn removed_lines_are_commented_on_the_old_side() {
     let fixture = Fixture::with_changes();
     let mut app = fixture.app();
     press(&mut app, &["c"]);
-    assert!(has(
-        &wide(&mut app),
-        "Comment on src/cache.rs:5 (removed lines)"
-    ));
+    assert!(has(&wide(&mut app), "Comment on src/cache.rs:5 (old side)"));
     type_text(&mut app, "Why remove this?");
     press(&mut app, &["ctrl+s"]);
     let anchor = app.comments[0].anchor.as_ref().unwrap();
@@ -1264,4 +1261,23 @@ fn file_search_opens_a_file_even_with_an_empty_query() {
     press(&mut app, &["1", "/", "enter"]);
     assert_eq!(app.focus, Focus::Viewer);
     assert!(app.viewer.data.as_ref().unwrap().note.is_none());
+}
+
+#[test]
+fn unchanged_lines_on_the_old_side_open_at_the_matching_new_line() {
+    let fixture = Fixture::with_changes();
+    let mut config = Config::default();
+    config.editor.file = Some(vec!["editor".into(), "{line}".into(), "{file}".into()]);
+    config.editor.terminal = Some(true);
+    let mut app = fixture.app_with(config, None, false);
+    press(&mut app, &["]", "t"]);
+    wide(&mut app);
+    press(&mut app, &["j", "j", "h", "c"]);
+    assert!(has(&wide(&mut app), "src/cache.rs:6 (old side)"));
+    type_text(&mut app, "Still here");
+    press(&mut app, &["enter", "e"]);
+    assert_eq!(app.take_terminal_editor().unwrap().argv[1], "7");
+    assert!(has(&wide(&mut app), "line 6 (old side)"));
+    press(&mut app, &["s"]);
+    assert_eq!(cursor(&app), new_line(7));
 }

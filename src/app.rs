@@ -1118,11 +1118,7 @@ impl App {
         match resolved {
             Ok((side, range)) => {
                 let path = data.path_on(side).to_owned();
-                let removed = if side == Side::Old && data.new.is_some() {
-                    " (removed lines)"
-                } else {
-                    ""
-                };
+                let version = if side == Side::Old { " (old side)" } else { "" };
                 let place = Place::After(Pos {
                     side,
                     line: range.end_line,
@@ -1130,7 +1126,7 @@ impl App {
                 self.open_draft(
                     place,
                     EditorState {
-                        title: format!("Comment on {path}:{}{removed}", range.label()),
+                        title: format!("Comment on {path}:{}{version}", range.label()),
                         target: EditTarget::Range { path, side, range },
                         text: TextArea::default(),
                     },
@@ -1536,23 +1532,28 @@ impl App {
         let Some(pos) = self.viewer.cursor_pos() else {
             return (1, None);
         };
+        let target = match pos.side {
+            Side::New => Some(pos.line),
+            Side::Old => self
+                .viewer
+                .find_row(pos)
+                .and_then(|row| self.viewer.rows[row].new),
+        };
         if !self.scope.is_working_tree() {
             let same = match (diff::read_worktree(&self.repo, relative), &data.new) {
                 (diff::Blob::Bytes(bytes), Some(new)) => anchor::content_hash(&bytes) == new.hash,
                 _ => false,
             };
-            return if same && pos.side == Side::New {
-                (pos.line, None)
-            } else {
-                (
+            if !same {
+                return (
                     1,
                     Some("Revision differs. Opened the working file at line 1".to_owned()),
-                )
-            };
+                );
+            }
         }
-        match pos.side {
-            Side::New => (pos.line, None),
-            Side::Old => {
+        match target {
+            Some(line) => (line, None),
+            None => {
                 let line = data.old_to_new(pos.line);
                 (
                     line,

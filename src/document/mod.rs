@@ -2,7 +2,7 @@ pub mod highlight;
 pub mod selection;
 pub mod source;
 
-use crate::git::{Hunk, Status};
+use crate::git::{Hunk, LineKind, Status};
 use crate::review::Side;
 use std::ops::Range;
 use std::sync::Arc;
@@ -137,8 +137,24 @@ impl FileData {
                 break;
             }
             if line < hunk.old_start + hunk.old_len {
-                let last = hunk.new_start + hunk.new_len.max(1) - 1;
-                return (hunk.new_start + (line - hunk.old_start)).min(last).max(1);
+                let (mut old, mut new) = (hunk.old_start, hunk.new_start);
+                let context = |kind| kind == LineKind::Context;
+                for run in hunk
+                    .lines
+                    .chunk_by(|a, b| context(a.kind) == context(b.kind))
+                {
+                    let old_len =
+                        run.iter().filter(|l| l.kind != LineKind::Addition).count() as u32;
+                    let new_len =
+                        run.iter().filter(|l| l.kind != LineKind::Deletion).count() as u32;
+                    if line < old + old_len {
+                        let nearest = new + (line - old).min(new_len.saturating_sub(1));
+                        let last = self.new.as_ref().map_or(1, |s| s.lines.len() as u32);
+                        return nearest.min(last).max(1);
+                    }
+                    old += old_len;
+                    new += new_len;
+                }
             }
             delta =
                 i64::from(hunk.new_start + hunk.new_len) - i64::from(hunk.old_start + hunk.old_len);

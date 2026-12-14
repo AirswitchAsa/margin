@@ -77,7 +77,7 @@ impl Marker {
                     "lines"
                 },
                 range.label(),
-                if side == Side::Old { " (removed)" } else { "" }
+                if side == Side::Old { " (old side)" } else { "" }
             ),
         }
     }
@@ -459,6 +459,14 @@ impl ViewerState {
     /// comment belongs to, or the line a fold or hunk header precedes.
     pub fn cursor_pos(&self) -> Option<Pos> {
         let row = self.rows.get(self.cursor)?;
+        if row.kind == RowKind::Comment
+            && let Some((side, range)) = self.marker(&row.text).and_then(|marker| marker.place)
+        {
+            return Some(Pos {
+                side,
+                line: range.end_line,
+            });
+        }
         if self.split_active
             && let Some(line) = row.line_on(self.active_side())
         {
