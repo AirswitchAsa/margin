@@ -104,6 +104,7 @@ out of band and was not transcribed, to avoid shipping an inexact copy.
   180 ms on a small repository, release build, Apple silicon) but not
   benchmarked systematically.
 - **Platform testing.** The automated tests and the pseudo-terminal smoke test
-  were run locally on macOS, and CI runs both on macOS and Linux. Hands-on
-  testing across terminal emulators has not been done.
+  are run locally on macOS. They passed on Linux in CI up to commit 4015971;
+  the CI workflow has since been removed, so Linux is no longer checked
+  automatically. Hands-on testing across terminal emulators has not been done.
 - **Windows** is not supported.
