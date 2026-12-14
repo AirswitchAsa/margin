@@ -1,0 +1,547 @@
+use crate::document::highlight::slot;
+use anyhow::{Context, Result, anyhow, bail};
+use ratatui::style::Color;
+use std::path::Path;
+
+pub type Rgb = (u8, u8, u8);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorDepth {
+    TrueColor,
+    Indexed,
+    Ansi,
+}
+
+impl ColorDepth {
+    pub fn detect(env: &dyn Fn(&str) -> Option<String>) -> ColorDepth {
+        let colorterm = env("COLORTERM").unwrap_or_default().to_lowercase();
+        let term = env("TERM").unwrap_or_default().to_lowercase();
+        if colorterm.contains("truecolor") || colorterm.contains("24bit") || term.contains("direct")
+        {
+            ColorDepth::TrueColor
+        } else if ["256color", "kitty", "ghostty", "alacritty", "wezterm"]
+            .iter()
+            .any(|hint| term.contains(hint))
+        {
+            ColorDepth::Indexed
+        } else {
+            ColorDepth::Ansi
+        }
+    }
+}
+
+/// Semantic colours used by every component. `Color::Reset` as a background
+/// means "leave the terminal's own background".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Theme {
+    pub name: String,
+    pub background: Color,
+    pub foreground: Color,
+    pub muted: Color,
+    pub border: Color,
+    pub focus: Color,
+    pub selection: Color,
+    pub cursor: Color,
+    pub diff_added_bg: Color,
+    pub diff_deleted_bg: Color,
+    pub diff_added_fg: Color,
+    pub diff_deleted_fg: Color,
+    pub diff_added_emphasis: Color,
+    pub diff_deleted_emphasis: Color,
+    pub comment_marker: Color,
+    pub comment_selected: Color,
+    pub comment_resolved: Color,
+    pub comment_outdated: Color,
+    pub success: Color,
+    pub warning: Color,
+    pub error: Color,
+    pub search_match: Color,
+    pub syntax: [Color; slot::COUNT],
+}
+
+/// The eight seed colours a palette is derived from, after the Convex themes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub name: &'static str,
+    pub paper: Rgb,
+    pub ink: Rgb,
+    pub accent: Rgb,
+    pub progress: Rgb,
+    pub secondary: Rgb,
+    pub add: Rgb,
+    pub remove: Rgb,
+    pub keyword: Rgb,
+}
+
+const fn rgb(value: u32) -> Rgb {
+    let [_, r, g, b] = value.to_be_bytes();
+    (r, g, b)
+}
+
+#[rustfmt::skip]
+const fn palette(name: &'static str, seeds: [u32; 8]) -> Palette {
+    Palette {
+        name,
+        paper: rgb(seeds[0]), ink: rgb(seeds[1]), accent: rgb(seeds[2]), progress: rgb(seeds[3]),
+        secondary: rgb(seeds[4]), add: rgb(seeds[5]), remove: rgb(seeds[6]), keyword: rgb(seeds[7]),
+    }
+}
+
+#[rustfmt::skip]
+pub const PALETTES: [Palette; 10] = [
+    //                    paper     ink       accent    progress  secondary add       remove    keyword
+    palette("sora",      [0xf9f9f8, 0x303d4b, 0x89c9ed, 0x006db8, 0x39688a, 0x257060, 0xa73d52, 0x5c5990]),
+    palette("washi",     [0xf9f7f2, 0x343b36, 0x89a799, 0x386658, 0x3a6359, 0x386647, 0xa33d4a, 0x805447]),
+    palette("sakura",    [0xfbf8f8, 0x47374e, 0xe397b9, 0xa93d6d, 0x7b4e76, 0x276960, 0xa33756, 0x60568d]),
+    palette("fuji",      [0xf8f7fa, 0x332c43, 0x967ac2, 0x714da4, 0x644b86, 0x206957, 0xa03751, 0x365f84]),
+    palette("ruri",      [0xf5f7f9, 0x182746, 0x305aa5, 0x2455a5, 0x395f7c, 0x176752, 0x9c3249, 0x684883]),
+    palette("yozora",    [0x10151d, 0xdce6f1, 0x8ac6f4, 0x77bdf6, 0xa7c9dd, 0x87cdb8, 0xf1989f, 0xb7adf1]),
+    palette("sumi",      [0x191919, 0xe7e2d9, 0xd4b994, 0xd7bb94, 0xbec7d1, 0xa8c9a2, 0xe9a198, 0xc7b5d9]),
+    palette("hisui",     [0x101815, 0xe0eee6, 0x81cdb0, 0x77c8a6, 0xd9be91, 0xa6d59b, 0xf09b8f, 0xa6bfe3]),
+    palette("shinonome", [0x242021, 0xf3e9e5, 0xf19580, 0xee9a80, 0xe7bf9e, 0x8dd1b9, 0xf08ca1, 0xc5b4e6]),
+    palette("yamabuki",  [0x21201e, 0xf2ebd9, 0xf4c153, 0xebc05e, 0xafc9db, 0xb5d29e, 0xf0987e, 0xdbaab5]),
+];
+
+pub fn builtin_names() -> Vec<&'static str> {
+    std::iter::once("terminal")
+        .chain(PALETTES.iter().map(|p| p.name))
+        .collect()
+}
+
+/// `amount` is the weight of `a`: 1.0 is all `a`, 0.0 is all `b`.
+pub fn blend(a: Rgb, b: Rgb, amount: f32) -> Rgb {
+    let mix = |x: u8, y: u8| (f32::from(x) * amount + f32::from(y) * (1.0 - amount)).round() as u8;
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+pub fn is_light(color: Rgb) -> bool {
+    0.299 * f32::from(color.0) + 0.587 * f32::from(color.1) + 0.114 * f32::from(color.2) > 140.0
+}
+
+fn cube_index(value: u8) -> u8 {
+    match value {
+        0..=47 => 0,
+        48..=114 => 1,
+        _ => (value - 35) / 40,
+    }
+}
+
+fn to_indexed((r, g, b): Rgb) -> Color {
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let (ri, gi, bi) = (cube_index(r), cube_index(g), cube_index(b));
+    let cube = (
+        LEVELS[ri as usize],
+        LEVELS[gi as usize],
+        LEVELS[bi as usize],
+    );
+    let average = (u16::from(r) + u16::from(g) + u16::from(b)) / 3;
+    let gray_step = ((average.saturating_sub(8)) / 10).min(23) as u8;
+    let gray = 8 + gray_step * 10;
+    let distance = |c: Rgb| {
+        let d = |x: u8, y: u8| (i32::from(x) - i32::from(y)).pow(2);
+        d(c.0, r) + d(c.1, g) + d(c.2, b)
+    };
+    if distance((gray, gray, gray)) < distance(cube) {
+        Color::Indexed(232 + gray_step)
+    } else {
+        Color::Indexed(16 + 36 * ri + 6 * gi + bi)
+    }
+}
+
+fn to_ansi((r, g, b): Rgb) -> Color {
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    if max - min < 24 {
+        return match max {
+            0..=70 => Color::Black,
+            71..=150 => Color::DarkGray,
+            151..=215 => Color::Gray,
+            _ => Color::White,
+        };
+    }
+    let on = |value: u8| value - min > (max - min) / 2;
+    match (on(r), on(g), on(b)) {
+        (true, false, false) => Color::Red,
+        (false, true, false) => Color::Green,
+        (true, true, false) => Color::Yellow,
+        (false, false, true) => Color::Blue,
+        (true, false, true) => Color::Magenta,
+        (false, true, true) => Color::Cyan,
+        _ => Color::Gray,
+    }
+}
+
+fn adapt(color: Color, depth: ColorDepth, background: bool) -> Color {
+    match (color, depth) {
+        (Color::Rgb(r, g, b), ColorDepth::Indexed) => to_indexed((r, g, b)),
+        (Color::Rgb(..), ColorDepth::Ansi) if background => Color::Reset,
+        (Color::Rgb(r, g, b), ColorDepth::Ansi) => to_ansi((r, g, b)),
+        (other, _) => other,
+    }
+}
+
+const TOKENS: [&str; 30] = [
+    "background",
+    "foreground",
+    "muted",
+    "border",
+    "focus",
+    "selection",
+    "cursor",
+    "diff.added.background",
+    "diff.deleted.background",
+    "diff.added.foreground",
+    "diff.deleted.foreground",
+    "diff.added.emphasis",
+    "diff.deleted.emphasis",
+    "comment.marker",
+    "comment.selected",
+    "comment.resolved",
+    "comment.outdated",
+    "status.success",
+    "status.warning",
+    "status.error",
+    "search.match",
+    "syntax.text",
+    "syntax.comment",
+    "syntax.keyword",
+    "syntax.punctuation",
+    "syntax.constant",
+    "syntax.function",
+    "syntax.type",
+    "syntax.string",
+    "syntax.invalid",
+];
+
+impl Theme {
+    /// Uses only the terminal's own sixteen colours and default background.
+    pub fn terminal() -> Theme {
+        Theme {
+            name: "terminal".to_owned(),
+            background: Color::Reset,
+            foreground: Color::Reset,
+            muted: Color::DarkGray,
+            border: Color::DarkGray,
+            focus: Color::Cyan,
+            selection: Color::Reset,
+            cursor: Color::Reset,
+            diff_added_bg: Color::Reset,
+            diff_deleted_bg: Color::Reset,
+            diff_added_fg: Color::Green,
+            diff_deleted_fg: Color::Red,
+            diff_added_emphasis: Color::Reset,
+            diff_deleted_emphasis: Color::Reset,
+            comment_marker: Color::Yellow,
+            comment_selected: Color::Cyan,
+            comment_resolved: Color::DarkGray,
+            comment_outdated: Color::Magenta,
+            success: Color::Green,
+            warning: Color::Yellow,
+            error: Color::Red,
+            search_match: Color::Reset,
+            syntax: [
+                Color::Reset,
+                Color::DarkGray,
+                Color::Magenta,
+                Color::Reset,
+                Color::Cyan,
+                Color::Blue,
+                Color::Yellow,
+                Color::Green,
+                Color::Red,
+            ],
+        }
+    }
+
+    pub fn from_palette(p: &Palette) -> Theme {
+        let c = |(r, g, b): Rgb| Color::Rgb(r, g, b);
+        let amber = if is_light(p.paper) {
+            rgb(0x94660a)
+        } else {
+            rgb(0xe6bd6c)
+        };
+        let warning = blend(amber, p.ink, 0.8);
+        let function = if is_light(p.accent) && is_light(p.paper) {
+            p.secondary
+        } else {
+            p.accent
+        };
+        Theme {
+            name: p.name.to_owned(),
+            background: c(p.paper),
+            foreground: c(p.ink),
+            muted: c(blend(p.ink, p.paper, 0.52)),
+            border: c(blend(p.ink, p.paper, 0.2)),
+            focus: c(p.progress),
+            selection: c(blend(p.accent, p.paper, 0.3)),
+            cursor: c(blend(p.ink, p.paper, 0.09)),
+            diff_added_bg: c(blend(p.add, p.paper, 0.13)),
+            diff_deleted_bg: c(blend(p.remove, p.paper, 0.13)),
+            diff_added_fg: c(p.add),
+            diff_deleted_fg: c(p.remove),
+            diff_added_emphasis: c(blend(p.add, p.paper, 0.32)),
+            diff_deleted_emphasis: c(blend(p.remove, p.paper, 0.32)),
+            comment_marker: c(p.secondary),
+            comment_selected: c(p.progress),
+            comment_resolved: c(blend(p.ink, p.paper, 0.42)),
+            comment_outdated: c(warning),
+            success: c(p.add),
+            warning: c(warning),
+            error: c(p.remove),
+            search_match: c(blend(amber, p.paper, 0.38)),
+            syntax: [
+                c(p.ink),
+                c(blend(p.ink, p.paper, 0.6)),
+                c(p.keyword),
+                c(blend(p.ink, p.paper, 0.83)),
+                c(p.secondary),
+                c(function),
+                c(p.secondary),
+                c(p.add),
+                c(p.remove),
+            ],
+        }
+    }
+
+    pub fn builtin(name: &str) -> Option<Theme> {
+        let name = match name.to_ascii_lowercase().as_str() {
+            "dark" => "sumi".to_owned(),
+            "light" => "washi".to_owned(),
+            other => other.to_owned(),
+        };
+        if name == "terminal" {
+            return Some(Theme::terminal());
+        }
+        PALETTES
+            .iter()
+            .find(|p| p.name == name)
+            .map(Theme::from_palette)
+    }
+
+    fn token(&mut self, name: &str) -> Option<&mut Color> {
+        Some(match name {
+            "background" => &mut self.background,
+            "foreground" => &mut self.foreground,
+            "muted" => &mut self.muted,
+            "border" => &mut self.border,
+            "focus" => &mut self.focus,
+            "selection" => &mut self.selection,
+            "cursor" => &mut self.cursor,
+            "diff.added.background" => &mut self.diff_added_bg,
+            "diff.deleted.background" => &mut self.diff_deleted_bg,
+            "diff.added.foreground" => &mut self.diff_added_fg,
+            "diff.deleted.foreground" => &mut self.diff_deleted_fg,
+            "diff.added.emphasis" => &mut self.diff_added_emphasis,
+            "diff.deleted.emphasis" => &mut self.diff_deleted_emphasis,
+            "comment.marker" => &mut self.comment_marker,
+            "comment.selected" => &mut self.comment_selected,
+            "comment.resolved" => &mut self.comment_resolved,
+            "comment.outdated" => &mut self.comment_outdated,
+            "status.success" => &mut self.success,
+            "status.warning" => &mut self.warning,
+            "status.error" => &mut self.error,
+            "search.match" => &mut self.search_match,
+            "syntax.text" => &mut self.syntax[slot::DEFAULT as usize],
+            "syntax.comment" => &mut self.syntax[slot::COMMENT as usize],
+            "syntax.keyword" => &mut self.syntax[slot::KEYWORD as usize],
+            "syntax.punctuation" => &mut self.syntax[slot::PUNCTUATION as usize],
+            "syntax.constant" => &mut self.syntax[slot::CONSTANT as usize],
+            "syntax.function" => &mut self.syntax[slot::FUNCTION as usize],
+            "syntax.type" => &mut self.syntax[slot::TYPE as usize],
+            "syntax.string" => &mut self.syntax[slot::STRING as usize],
+            "syntax.invalid" => &mut self.syntax[slot::INVALID as usize],
+            _ => return None,
+        })
+    }
+
+    /// Parses a custom theme file: an optional `base` built-in plus token
+    /// overrides, written either as dotted keys or nested tables.
+    pub fn from_toml(name: &str, text: &str) -> Result<Theme> {
+        let table: toml::Table = toml::from_str(text)?;
+        let base = match table.get("base") {
+            None => "terminal",
+            Some(toml::Value::String(base)) => base,
+            Some(_) => bail!("base must be the name of a built-in theme"),
+        };
+        let mut theme = Theme::builtin(base).ok_or_else(|| {
+            anyhow!(
+                "unknown base theme \"{base}\" (built-in themes: {})",
+                builtin_names().join(", ")
+            )
+        })?;
+        theme.name = name.to_owned();
+        let mut entries = Vec::new();
+        flatten("", &table, &mut entries);
+        for (key, value) in entries {
+            if key == "base" {
+                continue;
+            }
+            let toml::Value::String(value) = value else {
+                bail!("{key}: expected a colour string");
+            };
+            let color = parse_color(value).ok_or_else(|| {
+                anyhow!("{key}: invalid colour \"{value}\" (use #rrggbb, an ANSI colour name, 0-255, or \"default\")")
+            })?;
+            match theme.token(&key) {
+                Some(slot) => *slot = color,
+                None => bail!(
+                    "{key}: unknown theme token (known tokens: {})",
+                    TOKENS.join(", ")
+                ),
+            }
+        }
+        Ok(theme)
+    }
+
+    /// Resolves a theme by name: a file in `themes_dir` wins over a built-in.
+    pub fn load(name: &str, themes_dir: Option<&Path>, depth: ColorDepth) -> Result<Theme> {
+        let custom = themes_dir
+            .map(|dir| dir.join(format!("{name}.toml")))
+            .filter(|path| path.is_file());
+        let theme = match custom {
+            Some(path) => {
+                let text = std::fs::read_to_string(&path)
+                    .with_context(|| format!("cannot read {}", path.display()))?;
+                Theme::from_toml(name, &text)
+                    .with_context(|| format!("invalid theme {}", path.display()))?
+            }
+            None => Theme::builtin(name).ok_or_else(|| {
+                anyhow!(
+                    "unknown theme \"{name}\" (built-in themes: {}; custom themes live in ~/.config/margin/themes/<name>.toml)",
+                    builtin_names().join(", ")
+                )
+            })?,
+        };
+        Ok(theme.adapted(depth))
+    }
+
+    /// Degrades true-colour values for terminals that cannot show them.
+    pub fn adapted(mut self, depth: ColorDepth) -> Theme {
+        const BACKGROUNDS: [&str; 8] = [
+            "background",
+            "selection",
+            "cursor",
+            "diff.added.background",
+            "diff.deleted.background",
+            "diff.added.emphasis",
+            "diff.deleted.emphasis",
+            "search.match",
+        ];
+        for name in TOKENS {
+            if let Some(color) = self.token(name) {
+                *color = adapt(*color, depth, BACKGROUNDS.contains(&name));
+            }
+        }
+        self
+    }
+}
+
+fn flatten<'a>(prefix: &str, table: &'a toml::Table, out: &mut Vec<(String, &'a toml::Value)>) {
+    for (key, value) in table {
+        let name = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match value {
+            toml::Value::Table(inner) => flatten(&name, inner, out),
+            other => out.push((name, other)),
+        }
+    }
+}
+
+pub fn parse_color(text: &str) -> Option<Color> {
+    let text = text.trim().to_ascii_lowercase();
+    if let Some(hex) = text.strip_prefix('#') {
+        if hex.len() != 6 {
+            return None;
+        }
+        let value = u32::from_str_radix(hex, 16).ok()?;
+        let (r, g, b) = rgb(value);
+        return Some(Color::Rgb(r, g, b));
+    }
+    if let Ok(index) = text.parse::<u8>() {
+        return Some(Color::Indexed(index));
+    }
+    Some(match text.replace(['-', '_', ' '], "").as_str() {
+        "default" | "reset" | "none" => Color::Reset,
+        "black" => Color::Black,
+        "red" => Color::Red,
+        "green" => Color::Green,
+        "yellow" => Color::Yellow,
+        "blue" => Color::Blue,
+        "magenta" => Color::Magenta,
+        "cyan" => Color::Cyan,
+        "gray" | "grey" | "white" => Color::Gray,
+        "darkgray" | "darkgrey" | "brightblack" => Color::DarkGray,
+        "brightred" | "lightred" => Color::LightRed,
+        "brightgreen" | "lightgreen" => Color::LightGreen,
+        "brightyellow" | "lightyellow" => Color::LightYellow,
+        "brightblue" | "lightblue" => Color::LightBlue,
+        "brightmagenta" | "lightmagenta" => Color::LightMagenta,
+        "brightcyan" | "lightcyan" => Color::LightCyan,
+        "brightwhite" => Color::White,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_builtin_theme_resolves() {
+        for name in builtin_names() {
+            assert_eq!(Theme::builtin(name).unwrap().name, name);
+        }
+        assert_eq!(Theme::builtin("dark").unwrap().name, "sumi");
+        assert!(Theme::builtin("nope").is_none());
+    }
+
+    #[test]
+    fn palettes_derive_restrained_diff_tints() {
+        let sumi = Theme::builtin("sumi").unwrap();
+        assert_eq!(sumi.background, Color::Rgb(0x19, 0x19, 0x19));
+        let Color::Rgb(r, g, b) = sumi.diff_added_bg else {
+            panic!("expected rgb");
+        };
+        assert!(g > r && g > b && g < 0x50);
+    }
+
+    #[test]
+    fn custom_themes_override_tokens_on_a_base() {
+        let theme = Theme::from_toml(
+            "mine",
+            "base = \"sumi\"\nfocus = \"#ffcc00\"\n\"comment.marker\" = \"cyan\"\n[diff.added]\nbackground = \"22\"\n[syntax]\nkeyword = \"default\"\n",
+        )
+        .unwrap();
+        assert_eq!(theme.name, "mine");
+        assert_eq!(theme.focus, Color::Rgb(0xff, 0xcc, 0x00));
+        assert_eq!(theme.comment_marker, Color::Cyan);
+        assert_eq!(theme.diff_added_bg, Color::Indexed(22));
+        assert_eq!(theme.syntax[slot::KEYWORD as usize], Color::Reset);
+        assert_eq!(theme.foreground, Theme::builtin("sumi").unwrap().foreground);
+    }
+
+    #[test]
+    fn custom_theme_errors_name_the_problem() {
+        let unknown = Theme::from_toml("x", "glow = \"red\"\n").unwrap_err();
+        assert!(unknown.to_string().contains("glow: unknown theme token"));
+        let bad = Theme::from_toml("x", "focus = \"#12\"\n").unwrap_err();
+        assert!(bad.to_string().contains("focus: invalid colour"));
+    }
+
+    #[test]
+    fn colours_degrade_with_terminal_capability() {
+        let sumi = Theme::builtin("sumi").unwrap();
+        let indexed = sumi.clone().adapted(ColorDepth::Indexed);
+        assert!(matches!(indexed.foreground, Color::Indexed(_)));
+        assert!(matches!(indexed.diff_added_bg, Color::Indexed(_)));
+        let ansi = sumi.adapted(ColorDepth::Ansi);
+        assert_eq!(ansi.background, Color::Reset);
+        assert_eq!(ansi.diff_added_bg, Color::Reset);
+        assert_eq!(ansi.diff_deleted_fg, Color::Red);
+        let env = |name: &str| (name == "COLORTERM").then(|| "truecolor".to_owned());
+        assert_eq!(ColorDepth::detect(&env), ColorDepth::TrueColor);
+        assert_eq!(ColorDepth::detect(&|_| None), ColorDepth::Ansi);
+    }
+}

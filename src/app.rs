@@ -1,0 +1,1731 @@
+use crate::action::{Action, Context, Key, KeyMap};
+use crate::config::Config;
+use crate::document::source::HighlightCache;
+use crate::document::{self, FileData, FileEntry, Pos, ViewMode, selection};
+use crate::editor::{self, EditorCommand};
+use crate::git::{ChangedFile, Repo, Scope, ScopeSpec, diff, files};
+use crate::review::anchor::{self, NewAnchor};
+use crate::review::{self, Comment, Resolution, Session, Side, Store, UiState};
+use crate::tui::comment_editor::{self, EditTarget, EditorState, TextArea};
+use crate::tui::comments::{self, CommentsState};
+use crate::tui::files::{self as files_panel, FilesState};
+use crate::tui::layout::{self, Focus, Layout, Panels};
+use crate::tui::text;
+use crate::tui::theme::Theme;
+use crate::tui::viewer::{self, Marker, Reveal, ViewerState};
+use anyhow::Result;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
+use std::time::{Duration, Instant};
+
+const SCAN_DEBOUNCE: Duration = Duration::from_millis(200);
+const UI_SAVE_DELAY: Duration = Duration::from_millis(800);
+const WHEEL_LINES: usize = 3;
+
+pub struct Scan {
+    pub scope: Scope,
+    pub changed: Vec<ChangedFile>,
+    pub all_files: Vec<String>,
+}
+
+pub fn scan(repo: &Repo, spec: &ScopeSpec) -> Result<Scan> {
+    let scope = Scope::resolve(repo, spec)?;
+    let changed = files::changed_files(repo, &scope)?;
+    let all_files = files::all_files(repo, &scope)?;
+    Ok(Scan {
+        scope,
+        changed,
+        all_files,
+    })
+}
+
+pub enum Msg {
+    Scanned { seq: u64, result: Result<Scan> },
+    File { seq: u64, data: Arc<FileData> },
+    RepoChanged,
+    StateChanged,
+}
+
+enum Request {
+    Scan {
+        seq: u64,
+    },
+    File {
+        seq: u64,
+        entry: Box<FileEntry>,
+        scope: Box<Scope>,
+    },
+}
+
+struct Work {
+    repo: Repo,
+    spec: ScopeSpec,
+    context: u32,
+    cache: HighlightCache,
+}
+
+impl Work {
+    fn run(&mut self, request: Request) -> Msg {
+        match request {
+            Request::Scan { seq } => Msg::Scanned {
+                seq,
+                result: scan(&self.repo, &self.spec),
+            },
+            Request::File { seq, entry, scope } => Msg::File {
+                seq,
+                data: Arc::new(document::load(
+                    &self.repo,
+                    &scope,
+                    &entry,
+                    self.context,
+                    &mut self.cache,
+                )),
+            },
+        }
+    }
+}
+
+/// Runs Git and highlighting work off the input path. Requests that were
+/// superseded while queued are dropped before any work is done.
+pub struct Loader(LoaderKind);
+
+enum LoaderKind {
+    Threaded(Sender<Request>),
+    Inline(Box<Work>, VecDeque<Msg>),
+}
+
+impl Loader {
+    pub fn threaded(repo: &Repo, spec: &ScopeSpec, context: u32, results: Sender<Msg>) -> Loader {
+        let (tx, rx) = mpsc::channel::<Request>();
+        let mut work = Work::new(repo, spec, context);
+        std::thread::spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let (mut scan, mut file) = (None, None);
+                for request in std::iter::once(first).chain(rx.try_iter()) {
+                    match request {
+                        Request::Scan { .. } => scan = Some(request),
+                        Request::File { .. } => file = Some(request),
+                    }
+                }
+                for request in scan.into_iter().chain(file) {
+                    if results.send(work.run(request)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Loader(LoaderKind::Threaded(tx))
+    }
+
+    /// Executes requests immediately on the calling thread; used by tests.
+    pub fn inline(repo: &Repo, spec: &ScopeSpec, context: u32) -> Loader {
+        Loader(LoaderKind::Inline(
+            Box::new(Work::new(repo, spec, context)),
+            VecDeque::new(),
+        ))
+    }
+
+    fn request(&mut self, request: Request) {
+        match &mut self.0 {
+            LoaderKind::Threaded(tx) => {
+                let _ = tx.send(request);
+            }
+            LoaderKind::Inline(work, queue) => {
+                let msg = work.run(request);
+                queue.push_back(msg);
+            }
+        }
+    }
+
+    fn take(&mut self) -> Option<Msg> {
+        match &mut self.0 {
+            LoaderKind::Threaded(_) => None,
+            LoaderKind::Inline(_, queue) => queue.pop_front(),
+        }
+    }
+}
+
+impl Work {
+    fn new(repo: &Repo, spec: &ScopeSpec, context: u32) -> Work {
+        Work {
+            repo: repo.clone(),
+            spec: spec.clone(),
+            context,
+            cache: HighlightCache::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warning,
+    Error,
+}
+
+pub struct StatusLine {
+    pub text: String,
+    pub level: Level,
+    until: Instant,
+}
+
+pub struct SearchState {
+    pub target: Focus,
+    pub query: String,
+    origin: (usize, usize),
+}
+
+pub enum Modal {
+    None,
+    Editor(EditorState),
+    Search(SearchState),
+    ConfirmDelete { id: String },
+    Help { scroll: usize },
+}
+
+/// What should happen once a requested file has loaded.
+struct OpenIntent {
+    target: Option<Pos>,
+    mode: Option<ViewMode>,
+}
+
+enum Drag {
+    FilesDivider,
+    CommentsDivider,
+    Select(usize),
+}
+
+pub struct App {
+    pub repo: Repo,
+    pub config: Config,
+    pub theme: Theme,
+    pub keymap: KeyMap,
+    pub store: Store,
+    pub scope: Scope,
+    pub session: Session,
+    pub changed: Vec<ChangedFile>,
+    pub all_files: Vec<String>,
+    pub comments: Vec<Comment>,
+    pub files: FilesState,
+    pub viewer: ViewerState,
+    pub panel: CommentsState,
+    pub focus: Focus,
+    pub show_files: bool,
+    pub show_comments: bool,
+    pub files_width: Option<u16>,
+    pub comments_width: Option<u16>,
+    pub modal: Modal,
+    pub status: Option<StatusLine>,
+    /// Set while the last write of review data failed.
+    pub save_error: Option<String>,
+    pub size: Rect,
+    pub quit: bool,
+    pub dirty: bool,
+    source_default: bool,
+    loader: Loader,
+    scan_seq: u64,
+    file_seq: u64,
+    pending_open: Option<OpenIntent>,
+    scan_due: Option<Instant>,
+    ui_due: Option<Instant>,
+    ui_locked: bool,
+    drag: Option<Drag>,
+    terminal_editor: Option<EditorCommand>,
+}
+
+impl App {
+    pub fn new(
+        repo: Repo,
+        config: Config,
+        theme: Theme,
+        keymap: KeyMap,
+        spec: &ScopeSpec,
+        source: bool,
+        loader: Loader,
+    ) -> Result<App> {
+        let store = Store::new(&repo);
+        let first = scan(&repo, spec)?;
+        let session = review::open_session(&store, &repo, &first.scope)?;
+        let (ui, ui_locked) = match store.load_ui() {
+            Ok(ui) => (ui, false),
+            Err(_) => (UiState::default(), true),
+        };
+        let mut app = App {
+            files: FilesState {
+                all: source || ui.all_files || first.changed.is_empty(),
+                collapsed: ui.collapsed_dirs.iter().cloned().collect(),
+                ..FilesState::default()
+            },
+            viewer: ViewerState::new(
+                ui.wrap_lines.unwrap_or(config.ui.wrap_lines),
+                config.diff.intraline_highlighting,
+            ),
+            panel: CommentsState {
+                show_resolved: ui.show_resolved,
+                ..CommentsState::default()
+            },
+            focus: Focus::Viewer,
+            show_files: ui.show_files.unwrap_or(config.ui.show_files),
+            show_comments: ui.show_comments.unwrap_or(config.ui.show_comments),
+            files_width: ui.file_panel_width.or(config.ui.file_panel_width),
+            comments_width: ui.comment_panel_width.or(config.ui.comment_panel_width),
+            modal: Modal::None,
+            status: None,
+            save_error: None,
+            size: Rect::new(0, 0, 120, 40),
+            quit: false,
+            dirty: true,
+            source_default: source,
+            loader,
+            scan_seq: 0,
+            file_seq: 0,
+            pending_open: None,
+            scan_due: None,
+            ui_due: None,
+            ui_locked,
+            drag: None,
+            terminal_editor: None,
+            scope: first.scope,
+            changed: first.changed,
+            all_files: first.all_files,
+            comments: Vec::new(),
+            repo,
+            config,
+            theme,
+            keymap,
+            store,
+            session,
+        };
+        if ui_locked {
+            app.warn("ui-state.json is malformed; interface preferences will not be saved");
+        }
+        app.sync_comments();
+        app.rebuild_files();
+        let remembered = ui.selected_file.filter(|path| app.path_exists(path));
+        let (path, target, mode) = match remembered {
+            Some(path) => {
+                if !app.files.select_path(&path) {
+                    app.reveal_in_files(&path);
+                }
+                let target = ui
+                    .cursor_side
+                    .zip(ui.cursor_line)
+                    .map(|(side, line)| Pos { side, line });
+                let mode = ui.source_mode.then_some(ViewMode::Source);
+                (Some(path), target, mode)
+            }
+            None => {
+                let first = app.files.nodes.iter().position(|node| !node.is_dir);
+                app.files.selected = first.unwrap_or(0);
+                (
+                    first.map(|index| app.files.nodes[index].path.clone()),
+                    None,
+                    None,
+                )
+            }
+        };
+        if let Some(path) = path {
+            app.open_path(&path, target, mode);
+        }
+        app.pump();
+        Ok(app)
+    }
+
+    // ---- status -----------------------------------------------------
+
+    fn set_status(&mut self, text: impl Into<String>, level: Level) {
+        let seconds = if level == Level::Info { 4 } else { 8 };
+        self.status = Some(StatusLine {
+            text: text.into(),
+            level,
+            until: Instant::now() + Duration::from_secs(seconds),
+        });
+        self.dirty = true;
+    }
+
+    pub fn info(&mut self, text: impl Into<String>) {
+        self.set_status(text, Level::Info);
+    }
+
+    pub fn warn(&mut self, text: impl Into<String>) {
+        self.set_status(text, Level::Warning);
+    }
+
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.set_status(text, Level::Error);
+    }
+
+    // ---- data -------------------------------------------------------
+
+    fn path_exists(&self, path: &str) -> bool {
+        self.changed.iter().any(|f| f.path == path)
+            || self
+                .all_files
+                .binary_search_by(|p| p.as_str().cmp(path))
+                .is_ok()
+    }
+
+    fn entry_for(&self, path: &str) -> FileEntry {
+        FileEntry {
+            path: path.to_owned(),
+            change: self.changed.iter().find(|f| f.path == path).cloned(),
+        }
+    }
+
+    fn rebuild_files(&mut self) {
+        self.files
+            .rebuild(&self.changed, &self.all_files, &self.comments);
+    }
+
+    fn reload_comments(&mut self) {
+        match self.store.load() {
+            Ok(state) => {
+                self.comments = review::session_comments(&state, &self.session.id);
+                self.rebuild_files();
+                let visible = self.panel.visible(&self.comments);
+                if self.panel.selected_index(&visible).is_none() {
+                    self.panel.selected = None;
+                }
+            }
+            Err(err) => self.error(format!("{err:#}")),
+        }
+        self.dirty = true;
+    }
+
+    /// Brings anchors up to date with current content, then reloads.
+    fn sync_comments(&mut self) {
+        if let Err(err) = review::sync_anchors(
+            &self.store,
+            &self.repo,
+            &self.scope,
+            &self.session.id,
+            &self.changed,
+        ) {
+            self.error(format!("{err:#}"));
+        }
+        self.reload_comments();
+    }
+
+    /// Runs a mutation of review data and reports whether it was saved.
+    fn persist<T>(&mut self, result: Result<T>) -> Option<T> {
+        match result {
+            Ok(value) => {
+                self.save_error = None;
+                self.reload_comments();
+                Some(value)
+            }
+            Err(err) => {
+                let message = format!("{err:#}");
+                self.save_error = Some(message.clone());
+                self.error(message);
+                None
+            }
+        }
+    }
+
+    pub fn request_scan(&mut self) {
+        self.scan_seq += 1;
+        self.scan_due = None;
+        self.loader.request(Request::Scan { seq: self.scan_seq });
+    }
+
+    fn request_file(&mut self, entry: FileEntry) {
+        self.file_seq += 1;
+        self.loader.request(Request::File {
+            seq: self.file_seq,
+            entry: Box::new(entry),
+            scope: Box::new(self.scope.clone()),
+        });
+    }
+
+    /// Applies results produced by an inline loader.
+    pub fn pump(&mut self) {
+        while let Some(msg) = self.loader.take() {
+            self.handle_msg(msg);
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.viewer.loading || self.scan_due.is_some()
+    }
+
+    pub fn handle_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::Scanned { seq, result } if seq == self.scan_seq => match result {
+                Ok(scan) => self.apply_scan(scan),
+                Err(err) => self.error(format!("Refresh failed: {err:#}")),
+            },
+            Msg::File { seq, data } if seq == self.file_seq => self.apply_file(data),
+            Msg::Scanned { .. } | Msg::File { .. } => {}
+            Msg::RepoChanged => {
+                self.scan_due.get_or_insert(Instant::now() + SCAN_DEBOUNCE);
+            }
+            Msg::StateChanged => self.reload_comments(),
+        }
+        self.pump();
+    }
+
+    fn apply_scan(&mut self, scan: Scan) {
+        self.scope = scan.scope;
+        self.changed = scan.changed;
+        self.all_files = scan.all_files;
+        self.sync_comments();
+        if let Some(path) = self.viewer.path().map(str::to_owned) {
+            let entry = self.entry_for(&path);
+            self.viewer.entry = Some(entry.clone());
+            self.request_file(entry);
+        }
+        self.dirty = true;
+    }
+
+    fn apply_file(&mut self, data: Arc<FileData>) {
+        self.viewer.loading = false;
+        self.dirty = true;
+        let intent = self.pending_open.take();
+        if intent.is_none() && self.viewer.data.as_deref() == Some(&*data) {
+            return;
+        }
+        let previous = (
+            self.viewer.cursor_pos(),
+            self.viewer.cursor.saturating_sub(self.viewer.top),
+        );
+        let has_diff = data.has_diff();
+        self.viewer.data = Some(data);
+        match intent {
+            Some(intent) => {
+                self.viewer.expanded.clear();
+                self.viewer.search = None;
+                self.viewer.hscroll = 0;
+                self.viewer.top = 0;
+                self.viewer.cursor = 0;
+                self.viewer.mode = ViewMode::Source;
+                self.apply_intent(intent);
+            }
+            None => {
+                if !has_diff {
+                    self.viewer.mode = ViewMode::Source;
+                }
+                self.viewer.rebuild_rows();
+                if let (Some(pos), offset) = previous {
+                    self.viewer.goto(pos, Reveal::None);
+                    self.viewer.top = self.viewer.cursor.saturating_sub(offset);
+                }
+            }
+        }
+    }
+
+    fn apply_intent(&mut self, intent: OpenIntent) {
+        let Some(data) = self.viewer.data.clone() else {
+            return;
+        };
+        let wants_old = intent.target.is_some_and(|t| t.side == Side::Old);
+        let mode = match intent.mode {
+            _ if !data.has_diff() => ViewMode::Source,
+            _ if wants_old && data.new.is_some() => ViewMode::Diff,
+            Some(mode) => mode,
+            None if self.source_default => ViewMode::Source,
+            None => ViewMode::Diff,
+        };
+        self.viewer.mode = mode;
+        self.viewer.rebuild_rows();
+        match intent.target {
+            Some(target) => self.viewer.goto(target, Reveal::Center),
+            None => {
+                let first_change = self.viewer.rows.iter().position(|row| {
+                    matches!(
+                        row.kind,
+                        document::RowKind::Addition | document::RowKind::Deletion
+                    )
+                });
+                self.viewer.cursor = match mode {
+                    ViewMode::Diff => first_change.unwrap_or(0),
+                    ViewMode::Source => 0,
+                };
+                self.viewer.top = 0;
+                self.viewer.reveal = Reveal::Nearest;
+            }
+        }
+    }
+
+    /// Opens `path` in the viewer. Keeps the current mode when the file is
+    /// already open and no mode is requested.
+    pub fn open_path(&mut self, path: &str, target: Option<Pos>, mode: Option<ViewMode>) {
+        self.open_file(path, target, mode);
+        self.pump();
+    }
+
+    fn open_file(&mut self, path: &str, target: Option<Pos>, mode: Option<ViewMode>) {
+        self.dirty = true;
+        self.ui_changed();
+        if self
+            .files
+            .selected_node()
+            .is_none_or(|node| node.path != path)
+        {
+            self.files.select_path(path);
+        }
+        if self.viewer.path() == Some(path) && self.viewer.data.is_some() {
+            if let Some(mode) = mode {
+                self.viewer.set_mode(mode);
+            }
+            if let Some(target) = target {
+                if target.side == Side::Old
+                    && self
+                        .viewer
+                        .data
+                        .as_ref()
+                        .is_some_and(|d| d.new.is_some() && d.has_diff())
+                {
+                    self.viewer.set_mode(ViewMode::Diff);
+                }
+                self.viewer.goto(target, Reveal::Center);
+            }
+            return;
+        }
+        let entry = self.entry_for(path);
+        self.viewer.entry = Some(entry.clone());
+        self.viewer.data = None;
+        self.viewer.rows.clear();
+        self.viewer.selection = None;
+        self.viewer.loading = true;
+        self.pending_open = Some(OpenIntent { target, mode });
+        self.request_file(entry);
+    }
+
+    fn reveal_in_files(&mut self, path: &str) {
+        if self.files.filter.is_some() {
+            return;
+        }
+        if !self.files.all && !self.changed.iter().any(|f| f.path == path) {
+            self.files.all = true;
+        }
+        self.files.uncollapse(path);
+        self.rebuild_files();
+        self.files.select_path(path);
+    }
+
+    // ---- layout -----------------------------------------------------
+
+    pub fn layout(&self) -> Layout {
+        layout::compute(
+            self.size,
+            Panels {
+                show_files: self.show_files,
+                show_comments: self.show_comments,
+                files_width: self.files_width,
+                comments_width: self.comments_width,
+                focus: self.focus,
+            },
+        )
+    }
+
+    /// Area of the comment editor, carved from the bottom of the viewer.
+    pub fn editor_area(&self, layout: &Layout) -> Option<Rect> {
+        if !matches!(self.modal, Modal::Editor(_)) {
+            return None;
+        }
+        let column = layout.viewer.unwrap_or(layout.body);
+        let height = comment_editor::height(column.height);
+        Some(Rect::new(
+            column.x,
+            column.y + column.height.saturating_sub(height),
+            column.width,
+            height.min(column.height),
+        ))
+    }
+
+    /// Viewer area, excluding the comment editor while it is open.
+    pub fn viewer_area(&self, layout: &Layout) -> Option<Rect> {
+        let mut area = layout.viewer?;
+        if let Some(editor) = self.editor_area(layout) {
+            area.height = area.height.saturating_sub(editor.height);
+        }
+        Some(area)
+    }
+
+    pub fn markers(&self) -> Vec<Marker> {
+        let Some(data) = &self.viewer.data else {
+            return Vec::new();
+        };
+        self.comments
+            .iter()
+            .filter(|c| c.is_open() || self.panel.show_resolved)
+            .filter_map(|comment| {
+                let anchor = comment.anchor.as_ref()?;
+                let range = anchor.current?;
+                (comment.path == data.path_on(anchor.side)).then(|| Marker {
+                    id: comment.id.clone(),
+                    side: anchor.side,
+                    range,
+                    resolved: !comment.is_open(),
+                    selected: self.panel.selected.as_deref() == Some(&comment.id),
+                    preview: comment.body.lines().next().unwrap_or_default().to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    fn inline_extras(&self) -> HashMap<usize, usize> {
+        let mut extras = HashMap::new();
+        if self.config.ui.inline_comments {
+            for marker in self.markers() {
+                let row = self
+                    .viewer
+                    .rows
+                    .iter()
+                    .position(|row| row.line_on(marker.side) == Some(marker.range.end_line));
+                if let Some(row) = row {
+                    *extras.entry(row).or_default() += 1;
+                }
+            }
+        }
+        extras
+    }
+
+    /// Settles scroll positions for the given terminal size before drawing.
+    pub fn prepare(&mut self, size: Rect) {
+        self.size = size;
+        let layout = self.layout();
+        if let Some(area) = layout.files {
+            self.files
+                .clamp(area.height.saturating_sub(files_panel::HEADER_ROWS) as usize);
+        }
+        if let Some(area) = layout.comments {
+            let visible = self.panel.visible(&self.comments);
+            let selected = self.panel.selected_index(&visible);
+            let lines =
+                comments::lines(&visible, selected, comments::text_width(area), &self.theme);
+            let height = area.height.saturating_sub(comments::HEADER_ROWS) as usize;
+            comments::clamp(&mut self.panel, &lines, selected, height);
+        }
+        if let Some(area) = self.viewer_area(&layout) {
+            let metrics = viewer::metrics(&self.viewer, area, self.config.ui.line_numbers);
+            let extras = self.inline_extras();
+            self.viewer
+                .clamp(metrics.body.height as usize, metrics.code_width, &|row| {
+                    extras.get(&row).copied().unwrap_or(0)
+                });
+        }
+    }
+
+    fn viewer_height(&self) -> usize {
+        let layout = self.layout();
+        self.viewer_area(&layout)
+            .map_or(20, |a| {
+                a.height.saturating_sub(viewer::HEADER_ROWS) as usize
+            })
+            .max(2)
+    }
+
+    // ---- input ------------------------------------------------------
+
+    pub fn context(&self) -> Context {
+        match self.modal {
+            Modal::Editor(_) => Context::CommentEditor,
+            Modal::Search(_) => Context::Search,
+            Modal::ConfirmDelete { .. } | Modal::Help { .. } => Context::Dialog,
+            Modal::None => match self.focus {
+                Focus::Files => Context::Files,
+                Focus::Viewer => Context::Viewer,
+                Focus::Comments => Context::Comments,
+            },
+        }
+    }
+
+    pub fn handle_key(&mut self, event: KeyEvent) {
+        self.dirty = true;
+        let key = Key::from_event(event);
+        if let Some(action) = self.keymap.resolve(self.context(), key) {
+            self.dispatch(action);
+            return;
+        }
+        match &mut self.modal {
+            Modal::Editor(editor) => {
+                editor.text.handle_key(event);
+            }
+            Modal::Search(search) => {
+                let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
+                let edited = match event.code {
+                    KeyCode::Backspace => search.query.pop().is_some(),
+                    KeyCode::Char('u') if ctrl => {
+                        search.query.clear();
+                        true
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        search.query.push(c);
+                        true
+                    }
+                    _ => false,
+                };
+                if edited {
+                    self.search_changed();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn handle_paste(&mut self, pasted: &str) {
+        self.dirty = true;
+        match &mut self.modal {
+            Modal::Editor(editor) => editor.text.insert_str(pasted),
+            Modal::Search(search) => {
+                search
+                    .query
+                    .push_str(&text::label(pasted.lines().next().unwrap_or("")));
+                self.search_changed();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn dispatch(&mut self, action: Action) {
+        self.dirty = true;
+        match self.modal {
+            Modal::Editor(_) => return self.editor_action(action),
+            Modal::Search(_) => return self.search_action(action),
+            Modal::ConfirmDelete { .. } => return self.confirm_action(action),
+            Modal::Help { .. } => return self.help_action(action),
+            Modal::None => {}
+        }
+        match action {
+            Action::Quit => self.quit = true,
+            Action::FocusNext => self.cycle_focus(1),
+            Action::FocusPrevious => self.cycle_focus(-1),
+            Action::FocusFiles => {
+                self.show_files = true;
+                self.set_focus(Focus::Files);
+            }
+            Action::FocusViewer => self.set_focus(Focus::Viewer),
+            Action::FocusComments => {
+                self.show_comments = true;
+                self.set_focus(Focus::Comments);
+            }
+            Action::ToggleFiles => {
+                self.show_files = !self.show_files;
+                if !self.show_files && self.focus == Focus::Files {
+                    self.focus = Focus::Viewer;
+                }
+                self.ui_changed();
+            }
+            Action::ToggleComments => {
+                self.show_comments = !self.show_comments;
+                if !self.show_comments && self.focus == Focus::Comments {
+                    self.focus = Focus::Viewer;
+                }
+                self.ui_changed();
+            }
+            Action::Help => self.modal = Modal::Help { scroll: 0 },
+            Action::Refresh => {
+                self.request_scan();
+                self.info("Refreshed");
+            }
+            Action::OpenEditor => self.open_editor(true),
+            Action::OpenProject => self.open_editor(false),
+            Action::Cancel => self.cancel(),
+            Action::Search => {
+                let origin = (self.viewer.cursor, self.viewer.top);
+                let query = match self.focus {
+                    Focus::Comments => self.panel.filter.clone(),
+                    _ => String::new(),
+                };
+                self.modal = Modal::Search(SearchState {
+                    target: self.focus,
+                    query,
+                    origin,
+                });
+                self.search_changed();
+            }
+            other => match self.focus {
+                Focus::Files => self.files_action(other),
+                Focus::Viewer => self.viewer_action(other),
+                Focus::Comments => self.comments_action(other),
+            },
+        }
+        self.pump();
+    }
+
+    fn set_focus(&mut self, focus: Focus) {
+        self.focus = focus;
+        self.viewer.reveal = Reveal::Nearest;
+        if focus == Focus::Comments && self.panel.selected.is_none() {
+            let first = self
+                .panel
+                .visible(&self.comments)
+                .first()
+                .map(|c| c.id.clone());
+            self.panel.selected = first;
+            self.panel.reveal = true;
+        }
+        self.ui_changed();
+    }
+
+    fn cycle_focus(&mut self, step: isize) {
+        let mut order = Vec::new();
+        if self.show_files {
+            order.push(Focus::Files);
+        }
+        order.push(Focus::Viewer);
+        if self.show_comments {
+            order.push(Focus::Comments);
+        }
+        let at = order.iter().position(|f| *f == self.focus).unwrap_or(0) as isize;
+        let next = (at + step).rem_euclid(order.len() as isize) as usize;
+        self.set_focus(order[next]);
+    }
+
+    fn cancel(&mut self) {
+        match self.focus {
+            Focus::Viewer | Focus::Files => {
+                if self.viewer.selection.take().is_none() {
+                    self.viewer.search = None;
+                }
+            }
+            Focus::Comments => self.panel.filter.clear(),
+        }
+    }
+
+    // ---- files ------------------------------------------------------
+
+    fn files_action(&mut self, action: Action) {
+        let page = (self.layout().body.height as isize / 2).max(1);
+        let node = self.files.selected_node().cloned();
+        match action {
+            Action::MoveDown => self.files.move_by(1),
+            Action::MoveUp => self.files.move_by(-1),
+            Action::PageDown => self.files.move_by(page),
+            Action::PageUp => self.files.move_by(-page),
+            Action::Top => self.files.move_by(isize::MIN),
+            Action::Bottom => self.files.move_by(isize::MAX),
+            Action::Expand | Action::Collapse | Action::Select => {
+                let Some(node) = node else { return };
+                match (action, node.is_dir, node.expanded) {
+                    (Action::Select, false, _) => {
+                        self.open_file(&node.path, None, None);
+                        self.set_focus(Focus::Viewer);
+                    }
+                    (Action::Expand, true, true) => self.files.move_by(1),
+                    (Action::Expand | Action::Select, true, false) => {
+                        self.files.collapsed.remove(&node.path);
+                        self.rebuild_files();
+                    }
+                    (Action::Collapse | Action::Select, true, true) => {
+                        self.files.collapsed.insert(node.path);
+                        self.rebuild_files();
+                    }
+                    (Action::Collapse, _, _) => {
+                        let parent = self.files.nodes[..self.files.selected]
+                            .iter()
+                            .rposition(|n| n.is_dir && n.depth < node.depth);
+                        if let Some(parent) = parent {
+                            self.files.selected = parent;
+                            self.files.reveal = true;
+                        }
+                    }
+                    _ => {}
+                }
+                self.ui_changed();
+                return;
+            }
+            Action::ToggleScope => {
+                self.files.all = !self.files.all;
+                self.rebuild_files();
+                if let Some(path) = self.viewer.path().map(str::to_owned) {
+                    self.files.select_path(&path);
+                }
+                self.files.reveal = true;
+                self.ui_changed();
+                return;
+            }
+            Action::FileComment => {
+                match node.filter(|n| !n.is_dir) {
+                    Some(node) => {
+                        self.open_file(&node.path, None, None);
+                        self.begin_file_comment(&node.path);
+                    }
+                    None => self.warn("Select a file to comment on"),
+                }
+                return;
+            }
+            _ => return,
+        }
+        self.preview_selected();
+    }
+
+    /// Opens the file under the Files cursor without moving focus.
+    fn preview_selected(&mut self) {
+        let path = self
+            .files
+            .selected_node()
+            .filter(|node| !node.is_dir)
+            .map(|node| node.path.clone());
+        if let Some(path) = path.filter(|p| self.viewer.path() != Some(p)) {
+            self.open_file(&path, None, None);
+        }
+    }
+
+    // ---- viewer -----------------------------------------------------
+
+    fn viewer_action(&mut self, action: Action) {
+        let half = (self.viewer_height() / 2).max(1) as isize;
+        match action {
+            Action::MoveDown => self.viewer.move_cursor(1),
+            Action::MoveUp => self.viewer.move_cursor(-1),
+            Action::PageDown | Action::PageUp => {
+                let step = if action == Action::PageDown {
+                    half
+                } else {
+                    -half
+                };
+                self.viewer.top = self.viewer.top.saturating_add_signed(step);
+                self.viewer.move_cursor(step);
+            }
+            Action::Top => self.viewer.move_cursor(isize::MIN),
+            Action::Bottom => self.viewer.move_cursor(isize::MAX),
+            Action::ScrollLeft => self.viewer.hscroll = self.viewer.hscroll.saturating_sub(8),
+            Action::ScrollRight if !self.viewer.wrap => self.viewer.hscroll += 8,
+            Action::NextHunk | Action::PreviousHunk => {
+                let forward = action == Action::NextHunk;
+                if self.viewer.search.is_some() {
+                    if !self.viewer.step_match(forward) {
+                        self.info("No matches");
+                    }
+                } else if !self.viewer.step_hunk(forward) {
+                    self.info(if forward {
+                        "No more changes below"
+                    } else {
+                        "No more changes above"
+                    });
+                }
+            }
+            Action::SelectRange => {
+                self.viewer.selection = match self.viewer.selection {
+                    Some(_) => None,
+                    None => Some(self.viewer.cursor),
+                };
+            }
+            Action::AddComment => return self.begin_comment(),
+            Action::FileComment => match self.viewer.path().map(str::to_owned) {
+                Some(path) => return self.begin_file_comment(&path),
+                None => self.warn("No file is open"),
+            },
+            Action::ToggleSource => {
+                let has_diff = self.viewer.data.as_ref().is_some_and(|d| d.has_diff());
+                match self.viewer.mode {
+                    ViewMode::Diff => self.viewer.set_mode(ViewMode::Source),
+                    ViewMode::Source if has_diff => self.viewer.set_mode(ViewMode::Diff),
+                    ViewMode::Source => self.info("This file has no changes in the review scope"),
+                }
+                self.ui_changed();
+            }
+            Action::ExpandContext => {
+                if !self.viewer.expand_context() {
+                    self.info("No folded context here");
+                }
+            }
+            Action::ToggleWrap => {
+                self.viewer.wrap = !self.viewer.wrap;
+                self.viewer.hscroll = 0;
+                self.viewer.reveal = Reveal::Nearest;
+                self.ui_changed();
+            }
+            _ => return,
+        }
+        self.announce_comment_under_cursor();
+        self.ui_changed();
+    }
+
+    fn comments_at_cursor(&self) -> Vec<Marker> {
+        let Some(row) = self.viewer.rows.get(self.viewer.cursor) else {
+            return Vec::new();
+        };
+        let mut markers: Vec<Marker> = self
+            .markers()
+            .into_iter()
+            .filter(|m| m.covers(row))
+            .collect();
+        markers.sort_by_key(|m| !m.selected);
+        markers
+    }
+
+    fn announce_comment_under_cursor(&mut self) {
+        if self.viewer.selection.is_some() {
+            return;
+        }
+        if let Some(marker) = self.comments_at_cursor().first() {
+            let preview = text::label(&marker.preview);
+            self.info(format!("{}: {preview}", marker.id));
+        }
+    }
+
+    fn begin_comment(&mut self) {
+        if self.viewer.selection.is_none()
+            && let Some(marker) = self.comments_at_cursor().first()
+        {
+            let id = marker.id.clone();
+            return self.begin_edit(&id);
+        }
+        let Some(data) = self.viewer.data.clone().filter(|d| d.note.is_none()) else {
+            return self.warn("Nothing here to comment on; use a file comment instead");
+        };
+        let (low, high) = self.viewer.selection_bounds();
+        match selection::resolve(&self.viewer.rows, low, high) {
+            Ok((side, range)) => {
+                let path = data.path_on(side).to_owned();
+                let removed = if side == Side::Old && data.new.is_some() {
+                    " (removed lines)"
+                } else {
+                    ""
+                };
+                self.viewer.reveal = Reveal::Nearest;
+                self.modal = Modal::Editor(EditorState {
+                    title: format!("Comment on {path}:{}{removed}", range.label()),
+                    target: EditTarget::Range { path, side, range },
+                    text: TextArea::default(),
+                });
+            }
+            Err(message) => self.warn(message),
+        }
+    }
+
+    fn begin_file_comment(&mut self, path: &str) {
+        self.modal = Modal::Editor(EditorState {
+            title: format!("Comment on file {path}"),
+            target: EditTarget::File {
+                path: path.to_owned(),
+            },
+            text: TextArea::default(),
+        });
+    }
+
+    fn begin_edit(&mut self, id: &str) {
+        let Some(comment) = self.comments.iter().find(|c| c.id == id) else {
+            return;
+        };
+        self.modal = Modal::Editor(EditorState {
+            title: format!("Edit {} · {}", comment.id, comment.location()),
+            target: EditTarget::Existing { id: id.to_owned() },
+            text: TextArea::new(&comment.body),
+        });
+    }
+
+    fn editor_action(&mut self, action: Action) {
+        match action {
+            Action::Cancel => {
+                self.modal = Modal::None;
+                self.info("Draft discarded");
+            }
+            Action::Submit => self.submit_comment(),
+            _ => {}
+        }
+    }
+
+    fn submit_comment(&mut self) {
+        let Modal::Editor(editor) = &self.modal else {
+            return;
+        };
+        if editor.text.is_blank() {
+            return self.warn("Empty comments are not allowed");
+        }
+        let body = editor.text.text();
+        let result = match &editor.target {
+            EditTarget::Existing { id } => review::edit_comment(&self.store, id, &body),
+            EditTarget::File { path } => {
+                review::add_comment(&self.store, &self.session.id, path, &body, None)
+            }
+            EditTarget::Range { path, side, range } => {
+                let snapshot = self.viewer.data.as_ref().and_then(|d| d.snapshot(*side));
+                let Some(snapshot) = snapshot else {
+                    return self
+                        .error("The file changed underneath the draft; reopen it and retry");
+                };
+                let blob_oid = snapshot
+                    .revision
+                    .as_deref()
+                    .and_then(|rev| self.repo.blob_oid(rev, path));
+                let anchor = anchor::create(NewAnchor {
+                    side: *side,
+                    path,
+                    lines: &snapshot.lines,
+                    content_hash: &snapshot.hash,
+                    range: *range,
+                    revision: snapshot.revision.clone(),
+                    blob_oid,
+                });
+                review::add_comment(&self.store, &self.session.id, path, &body, Some(anchor))
+            }
+        };
+        if let Some(comment) = self.persist(result) {
+            self.modal = Modal::None;
+            self.viewer.selection = None;
+            self.panel.selected = Some(comment.id.clone());
+            self.panel.reveal = true;
+            self.info(format!("Saved {}", comment.id));
+        }
+    }
+
+    // ---- comments ---------------------------------------------------
+
+    fn selected_comment(&self) -> Option<Comment> {
+        let id = self.panel.selected.as_deref()?;
+        self.comments.iter().find(|c| c.id == id).cloned()
+    }
+
+    fn move_comment(&mut self, step: isize) {
+        let visible = self.panel.visible(&self.comments);
+        if visible.is_empty() {
+            return;
+        }
+        let index = match self.panel.selected_index(&visible) {
+            Some(index) => index.saturating_add_signed(step).min(visible.len() - 1),
+            None => 0,
+        };
+        let comment = visible[index].clone();
+        self.select_comment(&comment);
+    }
+
+    /// Selects a comment and shows its source without moving focus.
+    pub fn select_comment(&mut self, comment: &Comment) {
+        self.panel.selected = Some(comment.id.clone());
+        self.panel.reveal = true;
+        let old_side = comment.anchor.as_ref().is_some_and(|a| a.side == Side::Old);
+        let path = self
+            .changed
+            .iter()
+            .find(|f| old_side && f.old_path.as_deref() == Some(comment.path.as_str()))
+            .map_or(comment.path.clone(), |f| f.path.clone());
+        let target = comment.anchor.as_ref().map(|anchor| Pos {
+            side: anchor.side,
+            line: anchor
+                .current
+                .map_or(anchor.original.start_line, |r| r.start_line),
+        });
+        self.reveal_in_files(&path);
+        self.open_file(&path, target, None);
+        if comment.is_outdated() {
+            self.warn(format!(
+                "{} is outdated: its original code is no longer at this location",
+                comment.id
+            ));
+        }
+    }
+
+    fn comments_action(&mut self, action: Action) {
+        match action {
+            Action::MoveDown => self.move_comment(1),
+            Action::MoveUp => self.move_comment(-1),
+            Action::ToggleResolved => {
+                self.panel.show_resolved = !self.panel.show_resolved;
+                self.panel.reveal = true;
+                self.ui_changed();
+            }
+            _ => {
+                let Some(comment) = self.selected_comment() else {
+                    return self.info("No comment selected");
+                };
+                match action {
+                    Action::Jump => {
+                        self.select_comment(&comment);
+                        self.set_focus(Focus::Viewer);
+                    }
+                    Action::Edit => self.begin_edit(&comment.id),
+                    Action::Delete => self.modal = Modal::ConfirmDelete { id: comment.id },
+                    Action::ToggleResolution => self.toggle_resolution(&comment),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn toggle_resolution(&mut self, comment: &Comment) {
+        let status = match comment.status {
+            Resolution::Open => Resolution::Resolved,
+            Resolution::Resolved => Resolution::Open,
+        };
+        let before: Vec<String> = self
+            .panel
+            .visible(&self.comments)
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        let result = review::set_resolution(&self.store, std::slice::from_ref(&comment.id), status);
+        if self.persist(result).is_some() {
+            self.keep_selection_near(&before, &comment.id);
+            self.info(format!("{} {}", comment.id, status.as_str()));
+        }
+    }
+
+    /// After a comment left the visible list, selects its neighbour.
+    fn keep_selection_near(&mut self, before: &[String], id: &str) {
+        let visible = self.panel.visible(&self.comments);
+        if visible.iter().any(|c| c.id == id) {
+            self.panel.selected = Some(id.to_owned());
+            return;
+        }
+        let was = before.iter().position(|other| other == id).unwrap_or(0);
+        let next = visible.get(was.min(visible.len().saturating_sub(1)));
+        self.panel.selected = next.map(|c| c.id.clone());
+        self.panel.reveal = true;
+    }
+
+    fn confirm_action(&mut self, action: Action) {
+        let Modal::ConfirmDelete { id } = &self.modal else {
+            return;
+        };
+        let id = id.clone();
+        match action {
+            Action::Confirm => {
+                self.modal = Modal::None;
+                let before: Vec<String> = self
+                    .panel
+                    .visible(&self.comments)
+                    .iter()
+                    .map(|c| c.id.clone())
+                    .collect();
+                let result = review::delete_comment(&self.store, &id);
+                if self.persist(result).is_some() {
+                    self.keep_selection_near(&before, &id);
+                    self.info(format!("Deleted {id}"));
+                }
+            }
+            Action::Cancel => self.modal = Modal::None,
+            _ => {}
+        }
+    }
+
+    fn help_action(&mut self, action: Action) {
+        let Modal::Help { scroll } = &mut self.modal else {
+            return;
+        };
+        match action {
+            Action::MoveDown => *scroll += 1,
+            Action::MoveUp => *scroll = scroll.saturating_sub(1),
+            Action::Cancel | Action::Confirm => self.modal = Modal::None,
+            _ => {}
+        }
+    }
+
+    // ---- search -----------------------------------------------------
+
+    fn search_changed(&mut self) {
+        let Modal::Search(search) = &self.modal else {
+            return;
+        };
+        let (target, query, origin) = (search.target, search.query.clone(), search.origin);
+        match target {
+            Focus::Files => {
+                self.files.filter = Some(query);
+                self.rebuild_files();
+                self.files.selected = 0;
+                self.files.scroll = 0;
+            }
+            Focus::Viewer => {
+                self.viewer.set_search(&query);
+                self.viewer.cursor = origin.0;
+                self.viewer.top = origin.1;
+                self.viewer.match_from(origin.0);
+            }
+            Focus::Comments => {
+                self.panel.filter = query;
+                self.panel.scroll = 0;
+            }
+        }
+    }
+
+    fn search_action(&mut self, action: Action) {
+        let Modal::Search(search) = &self.modal else {
+            return;
+        };
+        let (target, origin) = (search.target, search.origin);
+        match (action, target) {
+            (Action::NextResult, Focus::Files) => self.files.move_by(1),
+            (Action::PreviousResult, Focus::Files) => self.files.move_by(-1),
+            (Action::NextResult, Focus::Viewer) => {
+                self.viewer.step_match(true);
+            }
+            (Action::PreviousResult, Focus::Viewer) => {
+                self.viewer.step_match(false);
+            }
+            (Action::NextResult, Focus::Comments) => self.move_comment(1),
+            (Action::PreviousResult, Focus::Comments) => self.move_comment(-1),
+            (Action::Confirm, Focus::Files) => {
+                let chosen = self.files.selected_node().map(|node| node.path.clone());
+                self.modal = Modal::None;
+                self.files.filter = None;
+                self.rebuild_files();
+                if let Some(path) = chosen {
+                    self.reveal_in_files(&path);
+                    self.open_file(&path, None, None);
+                }
+            }
+            (Action::Confirm, Focus::Viewer) => {
+                let found = self.viewer.search.as_ref().map(|s| s.matches.len());
+                self.modal = Modal::None;
+                match found {
+                    Some(0) => {
+                        self.viewer.search = None;
+                        self.info("No matches");
+                    }
+                    Some(count) => self.info(format!("{count} matches")),
+                    None => {}
+                }
+            }
+            (Action::Confirm, Focus::Comments) => {
+                self.modal = Modal::None;
+                let first = self
+                    .panel
+                    .visible(&self.comments)
+                    .first()
+                    .map(|c| (*c).clone());
+                if let Some(comment) = first
+                    && self.selected_comment().is_none()
+                {
+                    self.select_comment(&comment);
+                }
+            }
+            (Action::Cancel, target) => {
+                self.modal = Modal::None;
+                match target {
+                    Focus::Files => {
+                        self.files.filter = None;
+                        self.rebuild_files();
+                        if let Some(path) = self.viewer.path().map(str::to_owned) {
+                            self.files.select_path(&path);
+                        }
+                    }
+                    Focus::Viewer => {
+                        self.viewer.search = None;
+                        self.viewer.cursor = origin.0;
+                        self.viewer.top = origin.1;
+                    }
+                    Focus::Comments => self.panel.filter.clear(),
+                }
+            }
+            _ => {}
+        }
+        self.pump();
+    }
+
+    // ---- external editor --------------------------------------------
+
+    fn open_editor(&mut self, file: bool) {
+        let root = self.repo.root.clone();
+        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let mut note = None;
+        let mut line = 1;
+        let mut path = None;
+        if file {
+            let relative = match self.focus {
+                Focus::Files => self
+                    .files
+                    .selected_node()
+                    .filter(|n| !n.is_dir)
+                    .map(|n| n.path.clone()),
+                _ => self.viewer.path().map(str::to_owned),
+            };
+            let Some(relative) = relative else {
+                return self.warn("No file to open");
+            };
+            let full = root.join(&relative);
+            if !full.is_file() {
+                return self.error(format!(
+                    "{relative} does not exist in the working tree, so it cannot be opened for editing"
+                ));
+            }
+            if self.viewer.path() == Some(relative.as_str()) {
+                (line, note) = self.editor_line(&relative);
+            }
+            path = Some(full);
+        }
+        let target = editor::Target {
+            file: path.as_deref(),
+            line,
+            column: 1,
+            directory: &root,
+        };
+        match editor::command(&self.config.editor, &env, &target) {
+            Err(err) => self.error(format!("{err:#}")),
+            Ok(command) if command.terminal => self.terminal_editor = Some(command),
+            Ok(command) => match editor::spawn_detached(&command, &root) {
+                Ok(()) => {
+                    self.info(note.unwrap_or_else(|| format!("Opened in {}", command.argv[0])))
+                }
+                Err(err) => self.error(format!("{err:#}")),
+            },
+        }
+    }
+
+    /// The working-tree line to open, with a notice whenever the viewer is
+    /// not showing that exact line of the working-tree file.
+    fn editor_line(&self, relative: &str) -> (u32, Option<String>) {
+        let Some(data) = &self.viewer.data else {
+            return (1, None);
+        };
+        let Some(pos) = self.viewer.cursor_pos() else {
+            return (1, None);
+        };
+        if !self.scope.is_working_tree() {
+            let same = match (diff::read_worktree(&self.repo, relative), &data.new) {
+                (diff::Blob::Bytes(bytes), Some(new)) => anchor::content_hash(&bytes) == new.hash,
+                _ => false,
+            };
+            return if same && pos.side == Side::New {
+                (pos.line, None)
+            } else {
+                (
+                    1,
+                    Some(
+                        "Viewing a historical revision that differs from the working tree; opened without a line position"
+                            .to_owned(),
+                    ),
+                )
+            };
+        }
+        match pos.side {
+            Side::New => (pos.line, None),
+            Side::Old => {
+                let line = data.old_to_new(pos.line);
+                (
+                    line,
+                    Some(format!(
+                        "Removed line: opened the nearest working-tree line {line}"
+                    )),
+                )
+            }
+        }
+    }
+
+    pub fn take_terminal_editor(&mut self) -> Option<EditorCommand> {
+        self.terminal_editor.take()
+    }
+
+    pub fn editor_finished(&mut self, result: Result<std::process::ExitStatus>) {
+        match result {
+            Ok(status) if status.success() => {}
+            Ok(status) => self.warn(format!("Editor exited with {status}")),
+            Err(err) => self.error(format!("{err:#}")),
+        }
+        self.request_scan();
+        self.dirty = true;
+    }
+
+    // ---- mouse ------------------------------------------------------
+
+    pub fn handle_mouse(&mut self, event: MouseEvent) {
+        let layout = self.layout();
+        let (x, y) = (event.column, event.row);
+        let inside = |area: Option<Rect>| {
+            area.filter(|a| x >= a.x && x < a.x + a.width && y >= a.y && y < a.y + a.height)
+        };
+        if let Modal::Help { scroll } = &mut self.modal {
+            match event.kind {
+                MouseEventKind::ScrollDown => *scroll += WHEEL_LINES,
+                MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(WHEEL_LINES),
+                _ => return,
+            }
+            self.dirty = true;
+            return;
+        }
+        if !matches!(self.modal, Modal::None) {
+            return;
+        }
+        let was_dirty = std::mem::replace(&mut self.dirty, true);
+        let in_body = y >= layout.body.y && y < layout.body.y + layout.body.height;
+        match event.kind {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let step = if event.kind == MouseEventKind::ScrollDown {
+                    WHEEL_LINES as isize
+                } else {
+                    -(WHEEL_LINES as isize)
+                };
+                if inside(layout.files).is_some() {
+                    self.files.scroll = self.files.scroll.saturating_add_signed(step);
+                } else if inside(layout.comments).is_some() {
+                    self.panel.scroll = self.panel.scroll.saturating_add_signed(step);
+                } else if inside(layout.viewer).is_some() {
+                    self.viewer.top = self.viewer.top.saturating_add_signed(step);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if in_body && layout.files_divider == Some(x) {
+                    self.drag = Some(Drag::FilesDivider);
+                } else if in_body && layout.comments_divider == Some(x) {
+                    self.drag = Some(Drag::CommentsDivider);
+                } else if let Some(area) = inside(layout.files) {
+                    self.click_files(area, x, y);
+                } else if let Some(area) = inside(layout.comments) {
+                    self.click_comments(area, y);
+                } else if let Some(area) = inside(self.viewer_area(&layout)) {
+                    self.click_viewer(area, x, y);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => match self.drag {
+                Some(Drag::FilesDivider) => {
+                    self.files_width = Some(layout::clamp_width(
+                        x.saturating_sub(layout.body.x),
+                        layout.body.width,
+                    ));
+                    self.ui_changed();
+                }
+                Some(Drag::CommentsDivider) => {
+                    let right = layout.body.x + layout.body.width;
+                    self.comments_width = Some(layout::clamp_width(
+                        right.saturating_sub(x + 1),
+                        layout.body.width,
+                    ));
+                    self.ui_changed();
+                }
+                Some(Drag::Select(origin)) => {
+                    if let Some(area) = self.viewer_area(&layout)
+                        && let Some(row) = self.viewer_row_at(area, y)
+                    {
+                        self.viewer.cursor = row;
+                        self.viewer.selection = (row != origin).then_some(origin);
+                        self.viewer.reveal = Reveal::Nearest;
+                    }
+                }
+                None => {}
+            },
+            MouseEventKind::Up(MouseButton::Left) => self.drag = None,
+            _ => {
+                // Pointer motion and other buttons change nothing on screen.
+                self.dirty = was_dirty;
+                return;
+            }
+        }
+        self.pump();
+    }
+
+    fn click_files(&mut self, area: Rect, x: u16, y: u16) {
+        self.set_focus(Focus::Files);
+        if y == area.y {
+            if let Some(all) = files_panel::tab_at(area, x)
+                && all != self.files.all
+            {
+                self.files_action(Action::ToggleScope);
+            }
+            return;
+        }
+        if let Some(index) = self.files.row_at(area, y) {
+            self.files.selected = index;
+            if self.files.nodes[index].is_dir {
+                self.files_action(Action::Select);
+            } else {
+                self.preview_selected();
+            }
+        }
+    }
+
+    fn click_comments(&mut self, area: Rect, y: u16) {
+        self.set_focus(Focus::Comments);
+        let visible = self.panel.visible(&self.comments);
+        let selected = self.panel.selected_index(&visible);
+        let lines = comments::lines(&visible, selected, comments::text_width(area), &self.theme);
+        let clicked = comments::comment_at(&self.panel, &lines, area, y)
+            .and_then(|index| visible.get(index))
+            .map(|comment| (*comment).clone());
+        if let Some(comment) = clicked {
+            self.select_comment(&comment);
+        }
+    }
+
+    fn viewer_row_at(&self, area: Rect, y: u16) -> Option<usize> {
+        let metrics = viewer::metrics(&self.viewer, area, self.config.ui.line_numbers);
+        let extras = self.inline_extras();
+        let y = y.clamp(
+            metrics.body.y,
+            metrics.body.y + metrics.body.height.saturating_sub(1),
+        );
+        self.viewer
+            .row_at(&metrics, y, &|row| extras.get(&row).copied().unwrap_or(0))
+    }
+
+    fn click_viewer(&mut self, area: Rect, x: u16, y: u16) {
+        self.set_focus(Focus::Viewer);
+        self.viewer.reveal = Reveal::None;
+        if y == area.y {
+            if let Some(mode) = viewer::tab_at(area, x)
+                && mode != self.viewer.mode
+            {
+                self.viewer_action(Action::ToggleSource);
+            }
+            return;
+        }
+        if y < area.y + viewer::HEADER_ROWS || self.viewer.rows.is_empty() {
+            return;
+        }
+        let Some(row) = self.viewer_row_at(area, y) else {
+            return;
+        };
+        self.viewer.cursor = row;
+        self.viewer.selection = None;
+        self.drag = Some(Drag::Select(row));
+        let metrics = viewer::metrics(&self.viewer, area, self.config.ui.line_numbers);
+        let on_marker = x + 1 >= metrics.marker_x;
+        match self.comments_at_cursor().first() {
+            Some(marker) if on_marker => {
+                self.panel.selected = Some(marker.id.clone());
+                self.panel.reveal = true;
+                self.announce_comment_under_cursor();
+            }
+            Some(_) => self.announce_comment_under_cursor(),
+            None => {}
+        }
+        if matches!(self.viewer.rows[row].kind, document::RowKind::Fold { .. }) {
+            self.viewer.expand_context();
+        }
+        self.ui_changed();
+    }
+
+    // ---- timers and persistence -------------------------------------
+
+    pub fn tick(&mut self, now: Instant) {
+        if self.status.as_ref().is_some_and(|s| s.until <= now) {
+            self.status = None;
+            self.dirty = true;
+        }
+        if self.scan_due.is_some_and(|due| due <= now) {
+            self.request_scan();
+        }
+        if self.ui_due.is_some_and(|due| due <= now) {
+            self.save_ui();
+        }
+        self.pump();
+    }
+
+    fn ui_changed(&mut self) {
+        self.ui_due.get_or_insert(Instant::now() + UI_SAVE_DELAY);
+    }
+
+    pub fn ui_state(&self) -> UiState {
+        let pos = self.viewer.cursor_pos();
+        UiState {
+            selected_file: self.viewer.path().map(str::to_owned),
+            source_mode: self.viewer.mode == ViewMode::Source
+                && self.viewer.data.as_ref().is_some_and(|d| d.has_diff()),
+            cursor_side: pos.map(|p| p.side),
+            cursor_line: pos.map(|p| p.line),
+            all_files: self.files.all,
+            show_files: Some(self.show_files),
+            show_comments: Some(self.show_comments),
+            file_panel_width: self.files_width,
+            comment_panel_width: self.comments_width,
+            collapsed_dirs: self.files.collapsed.iter().cloned().collect(),
+            show_resolved: self.panel.show_resolved,
+            wrap_lines: Some(self.viewer.wrap),
+        }
+    }
+
+    pub fn save_ui(&mut self) {
+        self.ui_due = None;
+        if self.ui_locked {
+            return;
+        }
+        if let Err(err) = self.store.save_ui(&self.ui_state()) {
+            self.warn(format!("Could not save interface state: {err:#}"));
+        }
+    }
+}
