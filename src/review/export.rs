@@ -94,10 +94,26 @@ pub fn markdown(root: &str, session: Option<&Session>, comments: &[Comment]) -> 
         ));
         out.push_str(&format!("Status: {}\n", comment.status.as_str()));
         match &comment.anchor {
-            None => out.push_str("Anchor: none (file-level comment)\n"),
+            None => {
+                out.push_str("Anchor: none (file-level comment)\n");
+                if comment.original_path() != comment.path {
+                    out.push_str(&format!(
+                        "Original file: {}\n",
+                        single_line(comment.original_path())
+                    ));
+                }
+            }
             Some(anchor) => {
                 out.push_str(&format!("Anchor: {}\n", anchor.status.as_str()));
                 out.push_str(&format!("Side: {}\n", anchor.side.as_str()));
+                if let Some(first) = &comment.first_anchor {
+                    out.push_str(&format!(
+                        "First attachment: {}:{} ({})\n",
+                        single_line(&first.original.path),
+                        first.original.range().label(),
+                        first.side.as_str()
+                    ));
+                }
                 let original = anchor.original.range().label();
                 let moved_file = anchor.original.path != comment.path;
                 if anchor.status != AnchorStatus::Exact || moved_file {
@@ -268,6 +284,7 @@ mod tests {
             scope: ScopeSpec::WorkingTree,
             base_oid: Some("abc123".into()),
             target_oid: None,
+            rename_sources: Default::default(),
             created_at: "2026-12-14T02:00:00Z".into(),
             last_accessed_at: "2026-12-14T02:00:00Z".into(),
         }
@@ -283,6 +300,8 @@ mod tests {
             path: "src/cache.rs".into(),
             body: body.into(),
             status: Resolution::Open,
+            original_file: None,
+            first_anchor: None,
             anchor: Some(anchor::create(NewAnchor {
                 side: Side::New,
                 path: "src/cache.rs",

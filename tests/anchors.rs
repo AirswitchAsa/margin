@@ -211,3 +211,157 @@ fn stronger_context_beats_a_duplicate_at_the_original_position() {
         (AnchorStatus::Relocated, Some(LineRange::new(4, 4)))
     );
 }
+
+#[test]
+fn file_comments_keep_their_identity_across_renames_and_restarts() {
+    let fixture = Fixture::new();
+    let review = Review::open(&fixture, None);
+    let initial = review::add_comment(
+        &review.store,
+        &review.session,
+        "src/cache.rs",
+        "whole file",
+        None,
+    )
+    .unwrap();
+    fixture.git(&["mv", "src/cache.rs", "src/middle.rs"]);
+    assert_eq!(review.sync().path, "src/middle.rs");
+    let later = review::add_comment(
+        &review.store,
+        &review.session,
+        "src/middle.rs",
+        "later",
+        None,
+    )
+    .unwrap();
+    review::set_resolution(
+        &review.store,
+        std::slice::from_ref(&initial.id),
+        Resolution::Resolved,
+    )
+    .unwrap();
+    fixture.git(&["mv", "src/middle.rs", "src/final.rs"]);
+    let reopened = Review::open(&fixture, None);
+    reopened.sync();
+    let state = reopened.store.load().unwrap();
+    assert!(
+        state
+            .comments
+            .iter()
+            .all(|c| c.path == "src/final.rs" && c.anchor.is_none())
+    );
+    assert_eq!(state.comments[0].original_path(), "src/cache.rs");
+    assert_eq!(state.comments[1].original_path(), "src/middle.rs");
+    assert!(!state.comments[0].is_open());
+    assert_eq!(state.comments[1].id, later.id);
+    let output = fixture.margin(&[
+        "comments",
+        "--all",
+        "--file",
+        "src/cache.rs",
+        "--format",
+        "json",
+    ]);
+    let export: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(export["comments"][0]["id"], initial.id);
+    assert_eq!(export["comments"][0]["path"], "src/final.rs");
+    assert!(export["comments"][0]["anchor"].is_null());
+
+    fixture.git(&["mv", "src/final.rs", "src/cache.rs"]);
+    reopened.sync();
+    assert!(
+        reopened
+            .store
+            .load()
+            .unwrap()
+            .comments
+            .iter()
+            .all(|c| c.path == "src/cache.rs")
+    );
+}
+
+#[test]
+fn committing_a_rename_retires_the_previous_base_path() {
+    let fixture = Fixture::new();
+    let review = Review::open(&fixture, None);
+    review::add_comment(
+        &review.store,
+        &review.session,
+        "src/cache.rs",
+        "follow",
+        None,
+    )
+    .unwrap();
+    fixture.git(&["mv", "src/cache.rs", "src/store.rs"]);
+    assert_eq!(review.sync().path, "src/store.rs");
+    fixture.commit("rename");
+    fixture.write("src/cache.rs", "a different file\n");
+    fixture.git(&["mv", "src/store.rs", "src/final.rs"]);
+    assert_eq!(review.sync().path, "src/final.rs");
+}
+
+#[test]
+fn enclosing_function_distinguishes_identical_blocks_after_reordering() {
+    let fixture = Fixture::new();
+    let review = Review::open(&fixture, None);
+    let block = |name| {
+        format!(
+            "fn {name}() {{\n    a();\n    b();\n    c();\n    call();\n    d();\n    e();\n    f();\n}}\n"
+        )
+    };
+    let (a, b) = (block("first"), block("second"));
+    fixture.write("calls.rs", &format!("{a}{b}"));
+    review.comment(Side::New, "calls.rs", 5, 5);
+    fixture.write("calls.rs", &format!("{b}{a}"));
+    assert_eq!(
+        status(&review.sync()),
+        (AnchorStatus::Relocated, Some(LineRange::new(14, 14)))
+    );
+    fixture.write("calls.rs", &format!("{a}{a}"));
+    assert_eq!(status(&review.sync()), (AnchorStatus::Outdated, None));
+}
+
+#[test]
+fn reindentation_needs_a_consistent_shift_and_supporting_context() {
+    let fixture = Fixture::new();
+    let review = Review::open(&fixture, None);
+    fixture.write("calls.rs", "fn f() {\n    call(\n        arg);\n}\n");
+    review.comment(Side::New, "calls.rs", 2, 3);
+    fixture.write(
+        "calls.rs",
+        "fn f() {\n    if condition {\n        call(\n            arg);\n    }\n}\n",
+    );
+    assert_eq!(
+        status(&review.sync()),
+        (AnchorStatus::Relocated, Some(LineRange::new(3, 4)))
+    );
+    fixture.write("calls.rs", "fn f() {\n        call(\n        arg);\n}\n");
+    assert_eq!(status(&review.sync()), (AnchorStatus::Outdated, None));
+    fixture.write("calls.rs", "other\n        call(\n            arg);\nend\n");
+    assert_eq!(status(&review.sync()), (AnchorStatus::Outdated, None));
+}
+
+#[test]
+fn older_anchors_follow_the_base_path_without_saved_rename_metadata() {
+    let fixture = Fixture::new();
+    let review = Review::open(&fixture, None);
+    review.comment(Side::New, "src/cache.rs", 5, 5);
+    fixture.git(&["mv", "src/cache.rs", "src/middle.rs"]);
+    review.sync();
+    let path = review.store.state_path();
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    legacy["sessions"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("renameSources");
+    legacy["comments"][0]["anchor"]
+        .as_object_mut()
+        .unwrap()
+        .remove("enclosing");
+    std::fs::write(path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    fixture.git(&["mv", "src/middle.rs", "src/final.rs"]);
+    let moved = review.sync();
+    assert_eq!(moved.path, "src/final.rs");
+    assert_eq!(status(&moved).0, AnchorStatus::Exact);
+}

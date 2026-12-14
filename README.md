@@ -105,6 +105,7 @@ Press `?` inside Margin for the full list, generated from your configuration.
 | Comments | `j` `k` | Select a comment and show its source |
 | | `enter` | Jump to it and focus the viewer |
 | | `c` `d` `x` | Edit, delete (asks first), resolve or reopen |
+| | `m` | Move a comment, then press `m` in Viewer to attach it |
 | | `a` | Show or hide resolved comments |
 | | `/` | Filter comments; `esc` clears the filter |
 | Writing | `enter` | Save the comment |
@@ -115,6 +116,13 @@ Comments appear between the code lines they refer to, and you write them in the
 same place. Open comments start expanded. Resolved comments fold to one row
 in the viewer. Press `a` in Comments to include them in the list, then `x`
 to reopen one.
+
+Margin follows renames reported by Git, including several moves before a
+commit. When two copies of the same code match equally well, the comment
+stays visible in Comments as **outdated**. To reconnect it, select it there
+and press `m`. Navigate to the right file and line, optionally select a range
+with `v`, then press `m` in Viewer. Press `esc` to cancel. A file comment
+moves to the whole file. Moving keeps the comment ID, text and resolution.
 
 **Diff** shows only what changed in the review scope, with removed lines and a
 few lines of context. **Split** puts the old version on the left and the new

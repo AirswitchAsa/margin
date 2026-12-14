@@ -97,6 +97,9 @@ pub fn lines(
             }
             match anchor.status {
                 AnchorStatus::Exact => {}
+                AnchorStatus::Relocated if anchor.current == Some(anchor.original.range()) => {
+                    tag("reindented".to_owned(), muted)
+                }
                 AnchorStatus::Relocated => tag(
                     format!("moved from {}", anchor.original.range().label()),
                     muted,

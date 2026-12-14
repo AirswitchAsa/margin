@@ -125,6 +125,7 @@ fn execute(cli: Cli) -> Result<()> {
                 .filter(|c| {
                     file.as_ref().is_none_or(|file| {
                         &c.path == file
+                            || c.original_path() == file
                             || c.anchor.as_ref().is_some_and(|a| &a.original.path == file)
                     })
                 })

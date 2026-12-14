@@ -7,9 +7,9 @@ use crate::config::Config;
 
 use crate::document::{self, FileData, FileEntry, Pos, ViewMode, selection};
 use crate::editor::{self, EditorCommand};
-use crate::git::{ChangedFile, Repo, Scope, ScopeSpec, diff};
+use crate::git::{ChangedFile, Repo, Scope, ScopeSpec, diff, files};
 use crate::review::anchor::{self, NewAnchor};
-use crate::review::{self, Comment, Resolution, Session, Side, Store, UiState};
+use crate::review::{self, Anchor, Comment, LineRange, Resolution, Session, Side, Store, UiState};
 use crate::tui::comment_editor::{EditTarget, EditorState, TextArea};
 use crate::tui::comments::{self, CommentsState};
 use crate::tui::files::{self as files_panel, FilesState};
@@ -88,6 +88,7 @@ pub struct App {
     pub files_width: Option<u16>,
     pub comments_width: Option<u16>,
     pub modal: Modal,
+    pub moving: Option<Comment>,
     pub status: Option<StatusLine>,
     /// Set while the last write of review data failed.
     pub save_error: Option<String>,
@@ -150,6 +151,7 @@ impl App {
             files_width: ui.file_panel_width.or(config.ui.file_panel_width),
             comments_width: ui.comment_panel_width.or(config.ui.comment_panel_width),
             modal: Modal::None,
+            moving: None,
             status: None,
             save_error: None,
             size: Rect::new(0, 0, 120, 40),
@@ -183,7 +185,13 @@ impl App {
         }
         app.sync_comments();
         app.rebuild_files();
-        let remembered = ui.selected_file.filter(|path| app.path_exists(path));
+        let remembered = ui
+            .selected_file
+            .map(|path| {
+                let previous = app.session.rename_sources.get(&path).map(String::as_str);
+                files::renamed_path(&path, previous, &app.changed).to_owned()
+            })
+            .filter(|path| app.path_exists(path));
         let (path, target, mode) = match remembered {
             Some(path) => {
                 if !app.files.select_path(&path) {
@@ -361,6 +369,15 @@ impl App {
             self.refresh_after_draft = true;
             return;
         }
+        let renamed = self.viewer.entry.as_ref().and_then(|entry| {
+            let previous = entry
+                .change
+                .as_ref()
+                .filter(|_| self.scope.base_oid == scan.scope.base_oid)
+                .and_then(|f| f.old_path.as_deref());
+            let next = files::renamed_path(&entry.path, previous, &scan.changed);
+            (next != entry.path).then(|| next.to_owned())
+        });
         self.scope = scan.scope;
         self.session.base_oid.clone_from(&self.scope.base_oid);
         self.session.target_oid = self.scope.target_oid().map(str::to_owned);
@@ -368,12 +385,7 @@ impl App {
         self.all_files = scan.all_files;
         self.sync_comments();
         if let Some(path) = self.viewer.path().map(str::to_owned) {
-            if let Some(renamed) = self
-                .changed
-                .iter()
-                .find(|f| f.old_path.as_deref() == Some(&path))
-            {
-                let new = renamed.path.clone();
+            if let Some(new) = renamed {
                 let target = self.viewer.cursor_pos();
                 self.reveal_in_files(&new);
                 self.open_file(&new, target, Some(self.viewer.mode));
@@ -786,6 +798,11 @@ impl App {
     }
 
     fn cancel(&mut self) {
+        if self.moving.take().is_some() {
+            self.viewer.selection = None;
+            self.info("Move cancelled");
+            return;
+        }
         match self.focus {
             Focus::Viewer | Focus::Files => self.viewer.selection = None,
             Focus::Comments => {
@@ -931,6 +948,7 @@ impl App {
                     .is_none()
                     .then_some(self.viewer.cursor);
             }
+            Action::Reattach => return self.attach_here(),
             Action::AddComment => return self.begin_comment(),
             Action::FileComment => match self.viewer.path().map(str::to_owned) {
                 Some(path) => return self.begin_file_comment(&path),
@@ -1096,6 +1114,71 @@ impl App {
         self.viewer.reveal = Reveal::Nearest;
     }
 
+    fn selected_range(&self) -> Result<(Side, LineRange), &'static str> {
+        let (low, high) = self.viewer.selection_bounds();
+        if self.viewer.split_active {
+            selection::resolve_on(&self.viewer.rows, low, high, self.viewer.active_side())
+        } else {
+            selection::resolve(&self.viewer.rows, low, high)
+        }
+    }
+
+    fn create_anchor(&self, path: &str, side: Side, range: LineRange) -> Option<Anchor> {
+        let snapshot = self.viewer.data.as_ref()?.snapshot(side)?;
+        let blob_oid = snapshot
+            .revision
+            .as_deref()
+            .and_then(|rev| self.repo.blob_oid(rev, path));
+        Some(anchor::create(NewAnchor {
+            side,
+            path,
+            lines: &snapshot.lines,
+            content_hash: &snapshot.hash,
+            range,
+            revision: snapshot.revision.clone(),
+            blob_oid,
+        }))
+    }
+
+    fn attach_here(&mut self) {
+        let Some(previous) = &self.moving else {
+            return self.info("Start a move in Comments");
+        };
+        let Some(data) = self.viewer.data.as_ref() else {
+            return self.warn("Open the destination file first");
+        };
+        let (path, anchor) = if previous.anchor.is_some() {
+            let (side, range) = match self.selected_range() {
+                Ok(target) => target,
+                Err(message) => return self.warn(message),
+            };
+            let path = data.path_on(side);
+            let Some(anchor) = self.create_anchor(path, side, range) else {
+                return self.warn("Choose a line of code");
+            };
+            let current = review::side_bytes(&self.repo, &self.scope, side, path);
+            if current
+                .is_none_or(|bytes| anchor::content_hash(&bytes) != anchor.original.content_hash)
+            {
+                self.request_scan();
+                return self.warn("File changed. Check the target and retry");
+            }
+            (path, Some(anchor))
+        } else if self.path_exists(&data.path) {
+            (data.path.as_str(), None)
+        } else {
+            return self.warn("Choose a file in Files");
+        };
+        let result = review::reattach(&self.store, previous, path, anchor);
+        self.moving = None;
+        self.viewer.selection = None;
+        if let Some(comment) = self.persist(result) {
+            self.panel.selected = Some(comment.id.clone());
+            self.panel.reveal = true;
+            self.info(format!("Attached {} to {}", comment.id, comment.location()));
+        }
+    }
+
     fn begin_comment(&mut self) {
         if self.viewer.selection.is_none() {
             let existing = match self.viewer.inline {
@@ -1109,13 +1192,7 @@ impl App {
         let Some(data) = self.viewer.data.clone().filter(|d| d.note.is_none()) else {
             return self.warn("Select a code line or comment on the file");
         };
-        let (low, high) = self.viewer.selection_bounds();
-        let resolved = if self.viewer.split_active {
-            selection::resolve_on(&self.viewer.rows, low, high, self.viewer.active_side())
-        } else {
-            selection::resolve(&self.viewer.rows, low, high)
-        };
-        match resolved {
+        match self.selected_range() {
             Ok((side, range)) => {
                 let path = data.path_on(side).to_owned();
                 let version = if side == Side::Old { " (old side)" } else { "" };
@@ -1202,23 +1279,9 @@ impl App {
                 review::add_comment(&self.store, &self.session.id, path, &body, None)
             }
             EditTarget::Range { path, side, range } => {
-                let snapshot = self.viewer.data.as_ref().and_then(|d| d.snapshot(*side));
-                let Some(snapshot) = snapshot else {
+                let Some(anchor) = self.create_anchor(path, *side, *range) else {
                     return self.error("Source unavailable. Keep the draft and retry");
                 };
-                let blob_oid = snapshot
-                    .revision
-                    .as_deref()
-                    .and_then(|rev| self.repo.blob_oid(rev, path));
-                let anchor = anchor::create(NewAnchor {
-                    side: *side,
-                    path,
-                    lines: &snapshot.lines,
-                    content_hash: &snapshot.hash,
-                    range: *range,
-                    revision: snapshot.revision.clone(),
-                    blob_oid,
-                });
                 review::add_comment(&self.store, &self.session.id, path, &body, Some(anchor))
             }
         };
@@ -1294,9 +1357,14 @@ impl App {
                     return self.info("No comment selected");
                 };
                 match action {
-                    Action::Jump => {
+                    Action::Jump | Action::Reattach => {
                         self.select_comment(&comment);
                         self.set_focus(Focus::Viewer);
+                        if action == Action::Reattach {
+                            self.viewer.selection = None;
+                            self.status = None;
+                            self.moving = Some(comment);
+                        }
                     }
                     Action::Edit => self.begin_edit(&comment.id),
                     Action::Delete => {

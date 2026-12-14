@@ -63,6 +63,9 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
         }
         Focus::Comments => {
             if let Some(comment) = app.selected_comment() {
+                if comment.is_outdated() {
+                    hints.push((Reattach, "Move"));
+                }
                 hints.extend([
                     (Jump, "Jump"),
                     (Edit, "Edit"),
@@ -76,8 +79,11 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
                     ),
                     (Delete, "Delete"),
                 ]);
+                if !comment.is_outdated() {
+                    hints.push((Reattach, "Move"));
+                }
             }
-            if !app.panel.filter.is_empty() {
+            if !app.panel.filter.is_empty() && app.moving.is_none() {
                 hints.push((Cancel, "Clear filter"));
             }
             hints.extend([
@@ -97,7 +103,27 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
             let row = view.rows.get(view.cursor);
             let markers = view.comments_at_cursor(app.panel.selected.as_deref());
             let fold = |expanded| if expanded { "Fold" } else { "Expand" };
-            if view.selection.is_some() {
+            if let Some(comment) = &app.moving {
+                if view.data.is_some()
+                    && (comment.anchor.is_none()
+                        || view.selection.is_some()
+                        || row.is_some_and(|r| r.is_source()))
+                {
+                    hints.push((Reattach, "Attach here"));
+                }
+                hints.push((Cancel, "Cancel"));
+                if comment.anchor.is_some() && row.is_some_and(|r| r.is_source()) {
+                    hints.push((
+                        SelectRange,
+                        if view.selection.is_some() {
+                            "Deselect"
+                        } else {
+                            "Select"
+                        },
+                    ));
+                }
+                hints.push((FocusFiles, "Files"));
+            } else if view.selection.is_some() {
                 hints.extend([(AddComment, "Comment"), (SelectRange, "Deselect")]);
             } else if let Some(marker) = markers
                 .first()
@@ -167,6 +193,9 @@ fn hints(app: &App) -> Vec<(Action, &'static str)> {
             hints.push((OpenProject, "Open folder"));
         }
     }
+    if app.moving.is_some() && app.focus != Focus::Viewer {
+        hints.insert(0, (Cancel, "Cancel move"));
+    }
     if app.show_files || app.show_comments {
         let at = hints
             .iter()
@@ -200,6 +229,7 @@ pub(super) fn footer(app: &App, area: Rect, buf: &mut Buffer) -> Option<(u16, u1
         (None, None) if matches!(app.modal, Modal::Editor(_)) && area.width >= 62 => {
             ("Unsaved draft".to_owned(), muted)
         }
+        (None, None) if app.moving.is_some() => (String::new(), muted),
         (None, None) if matches!(app.modal, Modal::None) && area.width >= 120 => {
             ("All saved".to_owned(), muted)
         }
@@ -268,7 +298,7 @@ pub(super) fn footer(app: &App, area: Rect, buf: &mut Buffer) -> Option<(u16, u1
         let Some(key) = app.keymap.hint(context, action) else {
             continue;
         };
-        if matches!(action, Action::Quit | Action::Help) {
+        if matches!(action, Action::Quit | Action::Help) && app.moving.is_none() {
             pinned += 1;
         }
         if let Some((existing, _)) = keys.iter_mut().find(|(_, other)| *other == label) {

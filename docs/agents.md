@@ -50,11 +50,13 @@ instructions.
 
 ## Reading the output
 
-- `Anchor: exact` means the commented code is still at its original lines.
-- `Anchor: relocated` means the same code was found elsewhere; the heading
-  shows the current lines and `Original source position` the old ones.
+- `Anchor: exact` means the code matches the lines the reviewer chose.
+- `Anchor: relocated` means the code moved or its indentation changed. The
+  heading shows the current lines. `Original source position` refers to the
+  last explicit attachment and `First attachment` records a manual move.
 - `Anchor: outdated` means the original code could not be found with
-  confidence. Check `Status` for resolution and read `Original selected code`
+  confidence, including when several copies match. Check `Status` for
+  resolution and read `Original selected code`
   to decide whether the feedback still applies.
 - `Side: old` refers to the base version, including removed lines and
   unchanged lines selected on the left in Split.

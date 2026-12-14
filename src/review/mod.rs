@@ -8,7 +8,7 @@ pub use comment::{Anchor, AnchorStatus, Comment, LineRange, Original, Resolution
 pub use session::Session;
 pub use store::{State, Store, UiState};
 
-use crate::git::{Blob, ChangedFile, Repo, Scope, Target, diff};
+use crate::git::{Blob, ChangedFile, Repo, Scope, Target, diff, files};
 use crate::time;
 use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
@@ -20,6 +20,9 @@ pub fn open_session(store: &Store, repo: &Repo, scope: &Scope) -> Result<Session
         let session = match existing {
             Some(session) => {
                 session.last_accessed_at = now;
+                if session.base_oid != scope.base_oid {
+                    session.rename_sources.clear();
+                }
                 session.base_oid = scope.base_oid.clone();
                 session.target_oid = scope.target_oid().map(str::to_owned);
                 session.clone()
@@ -30,6 +33,7 @@ pub fn open_session(store: &Store, repo: &Repo, scope: &Scope) -> Result<Session
                     id: format!("s_{:02}", state.next_session),
                     worktree: repo.root.display().to_string(),
                     scope: scope.spec.clone(),
+                    rename_sources: Default::default(),
                     base_oid: scope.base_oid.clone(),
                     target_oid: scope.target_oid().map(str::to_owned),
                     created_at: now.clone(),
@@ -65,6 +69,8 @@ pub fn add_comment(
             body,
             status: Resolution::Open,
             anchor,
+            original_file: None,
+            first_anchor: None,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -81,6 +87,40 @@ pub fn edit_comment(store: &Store, id: &str, original: &str, body: &str) -> Resu
             comment.body = body;
             comment.updated_at = time::now();
         }
+        Ok(comment.clone())
+    })
+}
+
+pub fn reattach(
+    store: &Store,
+    previous: &Comment,
+    path: &str,
+    anchor: Option<Anchor>,
+) -> Result<Comment> {
+    store.update(|state| {
+        let comment = unchanged(state, &previous.id, &previous.body)?;
+        if comment.session_id != previous.session_id
+            || comment.path != previous.path
+            || comment.anchor != previous.anchor
+        {
+            bail!("{} moved elsewhere. Check its location first", previous.id);
+        }
+        if comment.anchor.is_some() != anchor.is_some() {
+            bail!("Choose the same kind of target");
+        }
+        if comment.path == path && comment.anchor == anchor {
+            return Ok(comment.clone());
+        }
+        if let Some(first) = comment.anchor.take() {
+            comment.first_anchor.get_or_insert_with(|| Box::new(first));
+        } else {
+            comment
+                .original_file
+                .get_or_insert_with(|| comment.path.clone());
+        }
+        comment.path = path.to_owned();
+        comment.anchor = anchor;
+        comment.updated_at = time::now();
         Ok(comment.clone())
     })
 }
@@ -169,6 +209,45 @@ pub fn side_bytes(repo: &Repo, scope: &Scope, side: Side, path: &str) -> Option<
     }
 }
 
+fn target_path<'a>(
+    repo: &Repo,
+    scope: &Scope,
+    session: &'a Session,
+    comment: &'a Comment,
+    changed: &'a [ChangedFile],
+) -> &'a str {
+    let path = comment.path.as_str();
+    if comment.anchor.as_ref().is_some_and(|a| a.side == Side::Old) {
+        return path;
+    }
+    let previous = session
+        .rename_sources
+        .get(path)
+        .filter(|_| session.base_oid == scope.base_oid);
+    if previous.is_none()
+        && let Some(anchor) = &comment.anchor
+    {
+        // Older reviews only have the path saved in the range anchor.
+        let original = &anchor.original.path;
+        if original != path
+            && !changed.iter().any(|f| f.path == path)
+            && match &scope.target {
+                Target::WorkingTree => repo
+                    .root
+                    .join(path)
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                Target::Commit(oid) => repo.blob_oid(oid, path).is_none(),
+            }
+            && let Some(base) = &scope.base_oid
+            && repo.blob_oid(base, original).is_some()
+        {
+            return files::renamed_path(path, Some(original), changed);
+        }
+    }
+    files::renamed_path(path, previous.map(String::as_str), changed)
+}
+
 /// Content hash and lines of one side of a file.
 type Content = (String, Vec<String>);
 
@@ -183,6 +262,10 @@ pub fn sync_anchors(
     let Some(session) = before.session(session_id) else {
         bail!("unknown session '{session_id}'");
     };
+    let rename_sources = changed
+        .iter()
+        .filter_map(|file| Some((file.path.clone(), file.old_path.clone()?)))
+        .collect();
     let mut snapshots: HashMap<(Side, String), Option<Content>> = HashMap::new();
     let mut updates = HashMap::new();
     for comment in before
@@ -191,36 +274,17 @@ pub fn sync_anchors(
         .filter(|c| c.session_id == session_id)
     {
         let side = comment.anchor.as_ref().map_or(Side::New, |a| a.side);
-        let mut path = comment.path.as_str();
-        let original = comment.anchor.as_ref().map(|a| a.original.path.as_str());
-        if side == Side::New
-            && let Some(file) = changed.iter().find(|f| {
-                f.old_path
-                    .as_deref()
-                    .is_some_and(|old| old == path || Some(old) == original)
-            })
-        {
-            path = &file.path;
-        }
+        let path = target_path(repo, scope, session, comment, changed);
         let located = comment.anchor.as_ref().map(|anchor| {
-            let mut snapshot = |path: &str| {
-                let content = snapshots.entry((side, path.to_owned())).or_insert_with(|| {
-                    let bytes = side_bytes(repo, scope, side, path)?;
-                    let text = std::str::from_utf8(&bytes).ok()?;
-                    Some((anchor::content_hash(&bytes), anchor::split_lines(text)))
-                });
-                content
-                    .as_ref()
-                    .map(|(hash, lines)| anchor::relocate(anchor, hash, lines))
-            };
-            let mut result = snapshot(path);
-            if result.is_none() && path != anchor.original.path {
-                result = snapshot(&anchor.original.path);
-                if result.is_some() {
-                    path = &anchor.original.path;
-                }
+            let content = snapshots.entry((side, path.to_owned())).or_insert_with(|| {
+                let bytes = side_bytes(repo, scope, side, path)?;
+                let text = std::str::from_utf8(&bytes).ok()?;
+                Some((anchor::content_hash(&bytes), anchor::split_lines(text)))
+            });
+            match content {
+                Some((hash, lines)) => anchor::relocate(anchor, hash, lines),
+                None => (AnchorStatus::Outdated, None),
             }
-            result.unwrap_or((AnchorStatus::Outdated, None))
         });
         if comment.path != path || located != comment.anchor.as_ref().map(|a| (a.status, a.current))
         {
@@ -228,6 +292,7 @@ pub fn sync_anchors(
         }
     }
     if updates.is_empty()
+        && session.rename_sources == rename_sources
         && session.base_oid == scope.base_oid
         && session.target_oid.as_deref() == scope.target_oid()
     {
@@ -237,9 +302,13 @@ pub fn sync_anchors(
         let Some(current) = state.sessions.iter_mut().find(|s| s.id == session_id) else {
             bail!("unknown session '{session_id}'");
         };
-        if current.base_oid != session.base_oid || current.target_oid != session.target_oid {
+        if current.base_oid != session.base_oid
+            || current.target_oid != session.target_oid
+            || current.rename_sources != session.rename_sources
+        {
             return Ok(());
         }
+        current.rename_sources = rename_sources;
         current.base_oid.clone_from(&scope.base_oid);
         current.target_oid = scope.target_oid().map(str::to_owned);
         for comment in state
@@ -252,6 +321,9 @@ pub fn sync_anchors(
             };
             if comment.path != previous.path || comment.anchor != previous.anchor {
                 continue;
+            }
+            if comment.anchor.is_none() && comment.original_file.is_none() {
+                comment.original_file = Some(comment.path.clone());
             }
             comment.path = path.to_owned();
             if let (Some(anchor), Some((status, current))) = (&mut comment.anchor, located) {

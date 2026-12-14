@@ -96,6 +96,7 @@ pub enum Action {
     ToggleAllComments,
     Newline,
     Jump,
+    Reattach,
     Edit,
     Delete,
     ToggleResolution,
@@ -372,6 +373,13 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         &["t"],
         "Switch between Split and Diff",
     ),
+    bind(
+        C::Viewer,
+        "reattach",
+        A::Reattach,
+        &["m"],
+        "Attach a comment after choosing Move in Comments",
+    ),
     bind(C::Viewer, "search", A::Search, &["/"], "Search code"),
     bind(
         C::Viewer,
@@ -463,6 +471,13 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         A::ToggleResolved,
         &["a"],
         "Show or hide resolved comments",
+    ),
+    bind(
+        C::Comments,
+        "reattach",
+        A::Reattach,
+        &["m"],
+        "Move the selected comment to a new location",
     ),
     bind(C::Comments, "search", A::Search, &["/"], "Search comments"),
     bind(

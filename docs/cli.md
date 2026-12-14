@@ -40,9 +40,10 @@ they warn on stderr and return the saved session. `sessions` lists the last
 saved counts and revisions without refreshing them.
 
 `comments` prints open comments, including outdated ones. `--all` adds resolved
-comments. `--file` matches the current repository-relative path and, for anchored
-comments, the original path too. An empty result is a successful, well-formed
-document: `No comments.` in Markdown, `"comments": []` in JSON. With no session
+comments. `--file` matches the current and original repository-relative paths.
+For a manually reattached range, it also matches the path at the last attachment.
+An empty result returns `No comments.` in Markdown or `"comments": []` in JSON.
+With no session
 yet, the session is reported as `none` / `null`.
 
 `resolve` and `reopen` validate every identifier before changing anything, so
@@ -102,6 +103,9 @@ Rules that keep the structure intact whatever the content is:
 - `Original source position` appears when the anchor is not exact or the file
   was renamed. `Resolved comments: N` appears when the output includes resolved comments.
 - A file-level comment has `Anchor: none (file-level comment)` and no code.
+  `Original file` gives the initial path after a move.
+- After a reviewer reattaches a range, `First attachment` identifies its first
+  path, lines and side. The code excerpt describes the active attachment.
 
 ## JSON format, schema version 1
 
@@ -166,12 +170,12 @@ Rules that keep the structure intact whatever the content is:
 | `comments[].anchor` | `null` for file-level comments |
 | `anchor.side` | `new` (target content) or `old` (base content, including unchanged lines on the left in Split) |
 | `anchor.status` | `exact`, `relocated` or `outdated`; independent of `status` |
-| `anchor.original` | Where the comment was created; never rewritten |
+| `anchor.original` | Where the reviewer last attached the comment. Automatic relocation never changes this |
 | `original.contentHash` | SHA-256 of the file the comment was made on |
 | `original.revision`, `original.blobOid` | Commit and blob for committed content; `null` for working-tree content |
 | `anchor.current` | Current line range; `null` when the anchor is outdated |
-| `selectedText` | The originally selected lines, joined with `\n` |
-| `contextBefore`, `contextAfter` | Up to three lines around the original selection |
+| `selectedText` | The last explicitly selected lines, joined with `\n` |
+| `contextBefore`, `contextAfter` | Up to three lines around the last explicit selection |
 
 Within schema version 1 field names are stable and every field is always
 present: optional values are `null`, never omitted. Line numbers are one-based.
@@ -238,8 +242,18 @@ State lives in the worktree's Git metadata directory, found with
 
 `scope` is `{ "kind": "working-tree" }`, or `{ "kind": "range" | "merge-base",
 "base": "…", "target": "…" }`. A session is resumed when the same scope is
-opened again. Anchors use the same shape as in the export. Identifiers come
-from the `next…` counters and are never reused.
+opened again. Identifiers come from the `next…` counters and are never reused.
+
+The following optional storage fields are local to Margin. Existing version 1
+files can be read without them. The JSON export still reports the active
+attachment using the same fields.
+
+- `session.renameSources` maps renamed paths to their paths at the current
+  base revision. Margin resets the mapping when the base changes.
+- `anchor.enclosing` records less-indented lines above the selection to help
+  distinguish similar blocks.
+- `comment.originalFile` keeps the first path of a moved file comment.
+  `comment.firstAnchor` keeps the first anchor after a manual move.
 
 Guarantees:
 

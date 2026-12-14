@@ -64,6 +64,12 @@ terminal background, with shading only when the terminal answers.
 then rescans after save or discard. A concurrent change to the same comment
 text blocks a stale edit or deletion. The unsaved draft remains in memory.
 
+**Reattaching comments.** In Comments, `m` starts a move. In Viewer, `m`
+attaches the comment to the current line, selection or whole file. `esc`
+cancels the move. An explicit move replaces the active attachment. Margin
+keeps the first attachment in local storage and retains the comment ID,
+body, creation time and resolution.
+
 **Extra default bindings (§11).** Beyond the specified tables: `enter` / `o`
 unfold hidden lines, `z` / `Z` fold comments, `t` toggles the side-by-side
 diff, `w` toggles wrapping, `C` and Files `c` create file comments, `x` and `d`
@@ -83,23 +89,23 @@ out of band and was not transcribed, to avoid shipping an inexact copy.
   panics. `SIGTERM` and `SIGHUP` are not intercepted, so killing the process
   can leave the terminal in raw mode (`reset` fixes it). Review data is safe
   either way because every change is written immediately.
-- **Reattaching anchors.** An outdated comment cannot be re-pointed at new code
-  from the interface. Delete it and comment again, or edit the code back.
 - **Comments that have no line on screen.** Comments on removed lines are
   shown in the diff. File view shows comments for the version on screen.
-  Comments inside folded lines are counted on the fold instead of shown. Outdated comments have no
-  position, so they appear only in the Comments panel.
+  Comments inside folded lines are counted on the fold. Outdated comments
+  have no position, so they appear only in the Comments panel.
 - **Fold state is not saved.** Which comments were folded by hand is forgotten
   when Margin exits.
-- **Relocation is textual.** Margin looks for the selected lines and uses
-  surrounding context to choose between duplicates. A previously confirmed
-  position breaks a tie between equally good matches. Blank selections
-  stay at the original position only. Trailing
-  whitespace is ignored. Other edits to the selection outdate the anchor.
-- **Renames** are followed when Git reports them for the review scope. A file
-  renamed and heavily rewritten may be reported as a delete and an add, which
-  outdates its comments. File-level comments store only the latest path, so
-  they can lose track of a second rename before a commit.
+- **Automatic relocation.** Margin compares the selected lines, nearby
+  context and up to three enclosing lines inferred from indentation. It
+  accepts a uniform indentation change with supporting context and ignores
+  trailing whitespace. This is a heuristic across languages. Rewritten code
+  and equally strong matches are marked outdated. A line number alone no
+  longer breaks a tie. Use `m` to choose the intended target.
+- **Renames.** Margin remembers how Git maps each renamed file to its path
+  at the review base, so file and range comments follow successive renames
+  and reversals. When Git reports a deletion and an addition separately,
+  or a rename was already lost by an earlier release, use `m` to reconnect
+  the comment.
 - **File watching** covers the whole worktree, including ignored directories;
   events are debounced. On Linux a very large tree can exceed the inotify
   watch limit, in which case Margin says so and `r` refreshes manually.

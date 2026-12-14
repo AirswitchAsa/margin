@@ -182,6 +182,14 @@ fn viewer_notice(app: &App) -> Option<String> {
     if let Modal::Editor(editor) = &app.modal {
         return Some(editor.title.clone());
     }
+    if let Some(comment) = &app.moving {
+        let target = if comment.anchor.is_some() {
+            "Choose a line or range"
+        } else {
+            "Choose a file"
+        };
+        return Some(format!("Moving {} · {target}", comment.id));
+    }
     if viewer.selection.is_some() {
         let (low, high) = viewer.selection_bounds();
         let lines = (low..=high)

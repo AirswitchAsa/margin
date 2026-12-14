@@ -56,9 +56,50 @@ pub fn create(new: NewAnchor<'_>) -> Anchor {
         },
         current: Some(LineRange::new(start as u32, end as u32)),
         selected_text: slice(start - 1, end).join("\n"),
+        enclosing: enclosing(new.lines, start - 1)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         context_before: slice(start.saturating_sub(1 + CONTEXT_LINES), start - 1),
         context_after: slice(end, end + CONTEXT_LINES),
     }
+}
+
+fn enclosing(lines: &[String], start: usize) -> Vec<&str> {
+    let Some(line) = lines.get(start) else {
+        return Vec::new();
+    };
+    let mut indent = line.len() - line.trim_start().len();
+    let mut parents = Vec::new();
+    for line in lines[..start].iter().rev().take(128) {
+        if indent == 0 || parents.len() == 3 {
+            break;
+        }
+        let text = line.trim_start();
+        let depth = line.len() - text.len();
+        if depth < indent && text.len() <= 512 && text.chars().any(char::is_alphanumeric) {
+            parents.push(text.trim_end());
+            indent = depth;
+        }
+    }
+    parents
+}
+
+fn reindented(lines: &[String], wanted: &[&str]) -> bool {
+    let mut shift = None;
+    for (have, want) in lines.iter().zip(wanted) {
+        if have.trim() != want.trim() {
+            return false;
+        }
+        if !have.trim().is_empty() {
+            let delta = have.trim_end().len() as isize - want.trim_end().len() as isize;
+            if shift.is_some_and(|prior| prior != delta) {
+                return false;
+            }
+            shift = Some(delta);
+        }
+    }
+    true
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -71,7 +112,7 @@ fn matches_at(lines: &[String], start: usize, wanted: &[&str]) -> bool {
         .is_some_and(|window| window.iter().zip(wanted).all(|(a, b)| same(a, b)))
 }
 
-/// Counts context lines that agree, walking outward from the candidate.
+/// Count matching neighbours until a difference, ignoring blank lines as evidence.
 fn context_score(lines: &[String], start: usize, len: usize, anchor: &Anchor) -> usize {
     let before = anchor
         .context_before
@@ -84,6 +125,7 @@ fn context_score(lines: &[String], start: usize, len: usize, anchor: &Anchor) ->
                 .and_then(|at| lines.get(at))
                 .is_some_and(|have| same(have, want))
         })
+        .filter(|(_, line)| !line.trim().is_empty())
         .count();
     let after = anchor
         .context_after
@@ -94,12 +136,11 @@ fn context_score(lines: &[String], start: usize, len: usize, anchor: &Anchor) ->
                 .get(start + len + i)
                 .is_some_and(|have| same(have, want))
         })
+        .filter(|(_, line)| !line.trim().is_empty())
         .count();
     before + after
 }
 
-/// Conservative, text-only relocation. Returns the anchor status together
-/// with the current range when it is confidently known.
 pub fn relocate(
     anchor: &Anchor,
     current_hash: &str,
@@ -123,14 +164,22 @@ pub fn relocate(
     }
     let mut best = None;
     let mut tied = false;
-    for start in 0..lines.len().saturating_sub(wanted.len() - 1) {
-        if !matches_at(lines, start, &wanted) {
+    for (start, window) in lines.windows(wanted.len()).enumerate() {
+        let exact = matches_at(lines, start, &wanted);
+        if !exact && !reindented(window, &wanted) {
             continue;
         }
-        let known = anchor
-            .current
-            .is_some_and(|r| r.start_line as usize == start + 1);
-        let score = (context_score(lines, start, wanted.len(), anchor), known);
+        let parents = enclosing(lines, start);
+        let shared = anchor
+            .enclosing
+            .iter()
+            .filter(|p| parents.contains(&p.as_str()))
+            .count();
+        let context = context_score(lines, start, wanted.len(), anchor);
+        if !exact && shared == 0 && context == 0 {
+            continue;
+        }
+        let score = (shared, context, exact);
         match best {
             Some((prior, _)) if prior > score => {}
             Some((prior, _)) if prior == score => tied = true,
@@ -140,10 +189,10 @@ pub fn relocate(
             }
         }
     }
-    let chosen = best.filter(|_| !tied).map(|(_, start)| start);
+    let chosen = best.filter(|_| !tied);
     match chosen {
-        Some(start) => (
-            if start + 1 == original.start_line as usize {
+        Some(((_, _, exact), start)) => (
+            if exact && start + 1 == original.start_line as usize {
                 AnchorStatus::Exact
             } else {
                 AnchorStatus::Relocated
@@ -250,14 +299,11 @@ mod tests {
     }
 
     #[test]
-    fn known_relocation_is_kept_while_it_still_matches() {
+    fn a_previous_line_number_does_not_break_a_tie() {
         let mut anchor = anchor_on(SOURCE, 2, 2);
         anchor.status = AnchorStatus::Relocated;
         anchor.current = Some(LineRange::new(4, 4));
         let edited = "a\nb\nc\n    one();\nd\n    one();\n";
-        assert_eq!(
-            check(&anchor, edited),
-            (AnchorStatus::Relocated, Some(LineRange::new(4, 4)))
-        );
+        assert_eq!(check(&anchor, edited), (AnchorStatus::Outdated, None));
     }
 }

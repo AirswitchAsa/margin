@@ -79,6 +79,26 @@ pub fn parse_name_status(bytes: &[u8]) -> Vec<ChangedFile> {
     files
 }
 
+pub fn renamed_path<'a>(
+    path: &'a str,
+    previous_source: Option<&'a str>,
+    changed: &'a [ChangedFile],
+) -> &'a str {
+    // Git reports each rename relative to the base, even after several moves.
+    let base = previous_source.unwrap_or(path);
+    if let Some(file) = changed.iter().find(|f| f.old_path.as_deref() == Some(base)) {
+        return &file.path;
+    }
+    if previous_source.is_some()
+        && !changed
+            .iter()
+            .any(|f| f.path == path || (f.path == base && f.status == Status::Deleted))
+    {
+        return base;
+    }
+    path
+}
+
 pub fn changed_files(repo: &Repo, scope: &Scope) -> Result<Vec<ChangedFile>> {
     let mut args = vec!["diff", "--name-status", "-z", "-M", "--no-ext-diff"];
     args.push(&scope.base_tree);

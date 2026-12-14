@@ -78,7 +78,7 @@ impl LineRange {
     }
 }
 
-/// Where the comment was first attached. Never rewritten after creation.
+/// The selection made by the reviewer. Automatic relocation only changes the current range.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Original {
@@ -106,6 +106,8 @@ pub struct Anchor {
     pub selected_text: String,
     pub context_before: Vec<String>,
     pub context_after: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enclosing: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,11 +119,24 @@ pub struct Comment {
     pub body: String,
     pub status: Resolution,
     pub anchor: Option<Anchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_anchor: Option<Box<Anchor>>,
     pub created_at: String,
     pub updated_at: String,
 }
 
 impl Comment {
+    pub fn original_path(&self) -> &str {
+        self.first_anchor
+            .as_deref()
+            .or(self.anchor.as_ref())
+            .map(|a| a.original.path.as_str())
+            .or(self.original_file.as_deref())
+            .unwrap_or(&self.path)
+    }
+
     pub fn is_open(&self) -> bool {
         self.status == Resolution::Open
     }

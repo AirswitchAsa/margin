@@ -171,6 +171,7 @@ actions in the same context is an error; rebind or disable one of them.
 | `select_range` | `v` | Toggle range selection |
 | `add_comment` | `c` | Comment on the line or selection; on a comment, edit it |
 | `file_comment` | `shift+c` | Comment on the whole file |
+| `reattach` | `m` | Attach the comment here after starting a move in Comments |
 | `toggle_source` | `s` | Switch between Diff and File |
 | `toggle_split` | `t` | Switch between Split and Diff |
 | `search` | `/` | Search code |
@@ -188,6 +189,7 @@ actions in the same context is an error; rebind or disable one of them.
 | `move_down` | `j`, `down` | Select next comment |
 | `move_up` | `k`, `up` | Select previous comment |
 | `jump` | `enter` | Jump to comment and focus Viewer |
+| `reattach` | `m` | Start moving the selected comment. Press `esc` to cancel |
 | `edit` | `c` | Edit selected comment |
 | `delete` | `d` | Delete selected comment (asks first) |
 | `toggle_resolution` | `x` | Resolve or reopen |

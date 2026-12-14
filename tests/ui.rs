@@ -1281,3 +1281,96 @@ fn unchanged_lines_on_the_old_side_open_at_the_matching_new_line() {
     press(&mut app, &["s"]);
     assert_eq!(cursor(&app), new_line(7));
 }
+
+#[test]
+fn viewer_follows_a_second_rename_and_its_reversal() {
+    let fixture = Fixture::new();
+    fixture.git(&["mv", "src/cache.rs", "src/store.rs"]);
+    let mut app = fixture.app();
+    press(&mut app, &["shift+c"]);
+    type_text(&mut app, "File feedback");
+    press(&mut app, &["enter"]);
+    for (from, to) in [
+        ("src/store.rs", "src/final.rs"),
+        ("src/final.rs", "src/cache.rs"),
+    ] {
+        fixture.git(&["mv", from, to]);
+        press(&mut app, &["r"]);
+        assert_eq!(app.viewer.path(), Some(to));
+        assert_eq!(app.comments[0].path, to);
+        assert!(viewer_has(&wide(&mut app), "File feedback"));
+    }
+}
+
+#[test]
+fn an_outdated_comment_can_be_reattached_without_losing_its_history() {
+    let fixture = Fixture::with_changes();
+    let mut app = fixture.app();
+    press(&mut app, &["j"]);
+    comment(&mut app, "Keep my ID");
+    let first = app.comments[0].clone();
+    fixture.write("src/cache.rs", "fn replacement() {}\n");
+    fixture.write("src/client.rs", "first\nsecond\n");
+    press(&mut app, &["r", "3"]);
+    assert!(app.comments[0].is_outdated());
+    assert!(wide(&mut app).last().unwrap().contains("m  Move"));
+    press(&mut app, &["m", "esc"]);
+    assert!(app.comments[0].is_outdated());
+    assert!(app.moving.is_none());
+    press(&mut app, &["3", "m", "1", "j", "enter", "v", "j"]);
+    assert!(has(&wide(&mut app), "Moving c_01"));
+    assert!(wide(&mut app).last().unwrap().contains("m  Attach here"));
+    press(&mut app, &["m"]);
+    let reopened = fixture.app();
+    let moved = &reopened.comments[0];
+    assert_eq!(
+        (&moved.id, &moved.body, &moved.created_at),
+        (&first.id, &first.body, &first.created_at)
+    );
+    assert_eq!(moved.path, "src/client.rs");
+    assert_eq!(moved.original_path(), "src/cache.rs");
+    assert_eq!(
+        moved.first_anchor.as_ref().unwrap().selected_text.trim(),
+        "self.lookup(key)"
+    );
+    assert_eq!(
+        moved.anchor.as_ref().unwrap().selected_text,
+        "first\nsecond"
+    );
+    assert!(!moved.is_outdated());
+    fixture.write("src/client.rs", "above\nfirst\nsecond\n");
+    let export = common::stdout(&fixture.margin(&["comments", "--file", "src/cache.rs"]));
+    assert!(export.contains("## [c_01] src/client.rs:2–3"));
+    assert!(export.contains("    first\n    second"));
+}
+
+#[test]
+fn reattaching_keeps_resolution_and_rejects_another_windows_move() {
+    let fixture = Fixture::with_changes();
+    let mut app = fixture.app();
+    press(&mut app, &["j"]);
+    comment(&mut app, "one");
+    let mut second = fixture.app();
+    press(&mut app, &["3", "m", "j", "j"]);
+    press(&mut second, &["3", "m", "k"]);
+    assert!(fixture.margin(&["resolve", "c_01"]).status.success());
+    press(&mut app, &["m"]);
+    press(&mut second, &["m"]);
+    let stored = fixture.app().comments.remove(0);
+    assert!(!stored.is_open());
+    assert_eq!(stored.position(), 6);
+    assert!(has(&wide(&mut second), "moved elsewhere"));
+}
+
+#[test]
+fn moving_a_file_comment_keeps_it_file_level() {
+    let fixture = Fixture::with_changes();
+    let mut app = fixture.app();
+    press(&mut app, &["shift+c"]);
+    type_text(&mut app, "File feedback");
+    press(&mut app, &["enter", "3", "m", "1", "j", "enter", "m"]);
+    let current = fixture.app().comments.remove(0);
+    assert_eq!(current.path, "src/client.rs");
+    assert_eq!(current.original_path(), "src/cache.rs");
+    assert!(current.anchor.is_none());
+}
