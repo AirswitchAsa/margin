@@ -183,7 +183,7 @@ pub fn comment_at(state: &CommentsState, lines: &[PanelLine], area: Rect, y: u16
 pub fn render(
     state: &CommentsState,
     visible: &[&Comment],
-    open_count: usize,
+    counts: crate::review::export::Counts,
     Attention { focused, hover }: Attention,
     theme: &Theme,
     area: Rect,
@@ -198,10 +198,11 @@ pub fn render(
             .add_modifier(Modifier::BOLD)
     };
     let x = put(buf, area, area.x + 1, area.y, "Comments", title);
-    let mut summary = format!("{open_count} open");
-    if state.show_resolved {
-        summary.push_str(" + resolved");
-    }
+    let mut summary = if state.show_resolved {
+        format!("{} total", counts.open + counts.resolved)
+    } else {
+        format!("{} open", counts.open)
+    };
     if !state.filter.is_empty() {
         summary = format!("/{}", text::label(&state.filter));
     }
@@ -213,10 +214,12 @@ pub fn render(
     let top = area.y + HEADER_ROWS;
     let height = area.height.saturating_sub(HEADER_ROWS) as usize;
     if visible.is_empty() {
-        let message = if state.filter.is_empty() {
-            "No comments yet"
-        } else {
+        let message = if !state.filter.is_empty() {
             "No matching comments"
+        } else if counts.resolved > 0 {
+            "No open comments"
+        } else {
+            "No comments yet"
         };
         put(buf, area, area.x + 1, top, message, muted);
         return;
@@ -224,7 +227,9 @@ pub fn render(
     let selected = state.selected_index(visible);
     let lines = lines(visible, selected, text_width(area), theme);
     let hovered = hover
-        .filter(|(x, y)| *x >= area.x && *x < area.x + area.width && *y >= top)
+        .filter(|(x, y)| {
+            *x >= area.x && *x < area.x + area.width && *y >= top && *y < area.bottom()
+        })
         .and_then(|(_, y)| lines.get(state.scroll + (y - top) as usize)?.comment);
     for (offset, line) in lines.iter().skip(state.scroll).take(height).enumerate() {
         let y = top + offset as u16;

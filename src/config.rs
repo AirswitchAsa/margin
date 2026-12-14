@@ -33,7 +33,7 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> UiConfig {
         UiConfig {
-            theme: "terminal".to_owned(),
+            theme: "auto".to_owned(),
             file_panel_width: None,
             comment_panel_width: None,
             show_files: true,

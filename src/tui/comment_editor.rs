@@ -198,7 +198,6 @@ impl TextArea {
             KeyCode::Char('w') if ctrl => self.delete_word_back(),
             KeyCode::Char('h') if ctrl => self.backspace(),
             KeyCode::Char('d') if ctrl => self.delete(),
-            KeyCode::Char('j') if ctrl => self.newline(),
             KeyCode::Char(c) if !ctrl && !alt => self.insert_char(c),
             _ => return false,
         }

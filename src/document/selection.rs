@@ -1,8 +1,8 @@
 use super::Row;
 use crate::review::{LineRange, Side};
 
-pub const NO_SOURCE: &str = "No source line here to comment on";
-pub const MIXED_SIDES: &str = "Selection mixes removed and added lines; select lines from one side";
+pub const NO_SOURCE: &str = "Choose a line of code to comment on";
+pub const MIXED_SIDES: &str = "Select added or removed lines separately";
 
 /// Reduces a row selection to a line range on a single source side.
 /// Synthetic rows inside the selection are ignored.

@@ -106,13 +106,13 @@ pub fn compute(area: Rect, panels: Panels) -> Layout {
     let mut left = body.x;
     let mut right = body.x + body.width;
     if files {
-        let width = files_width.min(body.width.saturating_sub(MIN_PANEL + 1));
+        let width = files_width.min(body.width.saturating_sub(MIN_VIEWER + 1));
         layout.files = Some(Rect::new(left, body.y, width, body.height));
         layout.files_divider = Some(left + width);
         left += width + 1;
     }
     if comments {
-        let width = comments_width.min((right - left).saturating_sub(MIN_PANEL + 1));
+        let width = comments_width.min((right - left).saturating_sub(MIN_VIEWER + 1));
         right -= width;
         layout.comments = Some(Rect::new(right, body.y, width, body.height));
         right -= 1;

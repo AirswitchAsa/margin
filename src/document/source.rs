@@ -41,7 +41,7 @@ impl HighlightCache {
 }
 
 fn megabytes(bytes: u64) -> String {
-    format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    format!("{:.1} MiB", bytes as f64 / 1_048_576.0)
 }
 
 fn snapshot(
@@ -53,7 +53,7 @@ fn snapshot(
     let bytes = match blob {
         Blob::Bytes(bytes) => bytes,
         Blob::Missing => return Err("File is not available".to_owned()),
-        Blob::Directory => return Err("Directory or submodule; nothing to display".to_owned()),
+        Blob::Directory => return Err("Cannot display a folder or submodule".to_owned()),
         Blob::TooLarge(size) => {
             return Err(format!(
                 "File is too large to display ({})",

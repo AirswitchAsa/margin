@@ -308,10 +308,7 @@ fn unsupported_content_gets_a_placeholder() {
         inner.to_str().unwrap(),
         "vendor/inner",
     ]);
-    assert_eq!(
-        note("vendor/inner"),
-        "Directory or submodule; nothing to display"
-    );
+    assert_eq!(note("vendor/inner"), "Cannot display a folder or submodule");
 }
 
 #[test]

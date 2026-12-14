@@ -44,7 +44,7 @@ impl Context {
             Context::Comments => "Comments",
             Context::CommentEditor => "Comment editor",
             Context::Search => "Search",
-            Context::Dialog => "Delete confirmation and this help",
+            Context::Dialog => "Help and delete confirmation",
         }
     }
 
@@ -195,7 +195,7 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         "open_project",
         A::OpenProject,
         &["shift+e"],
-        "Open the project folder in the editor or file manager",
+        "Open project folder",
     ),
     bind(C::Global, "refresh", A::Refresh, &["r"], "Refresh"),
     bind(C::Global, "help", A::Help, &["?"], "Show help"),
@@ -205,7 +205,7 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         "cancel",
         A::Cancel,
         &["esc"],
-        "Cancel selection, search or filter",
+        "Clear selection or comment filter",
     ),
     bind(
         C::Files,
@@ -220,30 +220,30 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         "expand",
         A::Expand,
         &["l", "right"],
-        "Expand directory",
+        "Expand folder or move to first child",
     ),
     bind(
         C::Files,
         "collapse",
         A::Collapse,
         &["h", "left"],
-        "Collapse directory",
+        "Collapse folder or move to parent",
     ),
     bind(
         C::Files,
         "select",
         A::Select,
         &["enter"],
-        "Open selected file",
+        "Open file or toggle folder",
     ),
     bind(
         C::Files,
         "toggle_scope",
         A::ToggleScope,
         &["f"],
-        "Toggle Changes / All Files",
+        "Switch between Changes and All",
     ),
-    bind(C::Files, "search", A::Search, &["/"], "Fuzzy file search"),
+    bind(C::Files, "search", A::Search, &["/"], "Search file paths"),
     bind(
         C::Files,
         "add_comment",
@@ -256,14 +256,14 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         "page_down",
         A::PageDown,
         &["ctrl+d", "pagedown"],
-        "Page down",
+        "Half page down",
     ),
     bind(
         C::Files,
         "page_up",
         A::PageUp,
         &["ctrl+u", "pageup"],
-        "Page up",
+        "Half page up",
     ),
     bind(C::Files, "top", A::Top, &["g", "home"], "Jump to first"),
     bind(
@@ -292,14 +292,14 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         "scroll_left",
         A::ScrollLeft,
         &["h", "left"],
-        "Scroll left; side by side, move to the old side",
+        "Scroll left or choose the old side in Split",
     ),
     bind(
         C::Viewer,
         "scroll_right",
         A::ScrollRight,
         &["l", "right"],
-        "Scroll right; side by side, move to the new side",
+        "Scroll right or choose the new side in Split",
     ),
     bind(
         C::Viewer,
@@ -349,7 +349,7 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         "add_comment",
         A::AddComment,
         &["c"],
-        "Comment on the line or selection; edit the comment under the cursor",
+        "Comment on code or edit a comment",
     ),
     bind(
         C::Viewer,
@@ -363,14 +363,14 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         "toggle_source",
         A::ToggleSource,
         &["s"],
-        "Switch between the changes and the whole file",
+        "Switch between Diff and File",
     ),
     bind(
         C::Viewer,
         "toggle_split",
         A::ToggleSplit,
         &["t"],
-        "Toggle side-by-side diff",
+        "Switch between Split and Diff",
     ),
     bind(C::Viewer, "search", A::Search, &["/"], "Search code"),
     bind(
@@ -378,21 +378,21 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         "expand_context",
         A::ExpandContext,
         &["enter", "o"],
-        "Expand folded lines; fold or unfold the comment under the cursor",
+        "Expand hidden lines or toggle a comment",
     ),
     bind(
         C::Viewer,
         "toggle_comment",
         A::ToggleComment,
         &["z"],
-        "Fold or unfold the comments on this line",
+        "Fold or expand comments on this line",
     ),
     bind(
         C::Viewer,
         "toggle_all_comments",
         A::ToggleAllComments,
         &["shift+z"],
-        "Fold or unfold every comment in the file",
+        "Fold or expand all comments in this file",
     ),
     bind(
         C::Viewer,
@@ -491,7 +491,7 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         "confirm",
         A::Confirm,
         &["enter"],
-        "Next match in a file; open the chosen file; keep the comment filter",
+        "Next match, open file or keep filter",
     ),
     bind(
         C::Search,
@@ -643,14 +643,14 @@ impl Key {
             KeyCode::BackTab => out.push_str("shift+tab"),
             KeyCode::Backspace => out.push_str("backspace"),
             KeyCode::Delete => out.push_str("delete"),
-            KeyCode::Up => out.push('↑'),
-            KeyCode::Down => out.push('↓'),
-            KeyCode::Left => out.push('←'),
-            KeyCode::Right => out.push('→'),
+            KeyCode::Up => out.push_str("up"),
+            KeyCode::Down => out.push_str("down"),
+            KeyCode::Left => out.push_str("left"),
+            KeyCode::Right => out.push_str("right"),
             KeyCode::Home => out.push_str("home"),
             KeyCode::End => out.push_str("end"),
-            KeyCode::PageUp => out.push_str("pageup"),
-            KeyCode::PageDown => out.push_str("pagedown"),
+            KeyCode::PageUp => out.push_str("page up"),
+            KeyCode::PageDown => out.push_str("page down"),
             KeyCode::F(n) => out.push_str(&format!("f{n}")),
             _ => out.push('?'),
         }
@@ -756,10 +756,14 @@ impl KeyMap {
 
     /// Label of the first key bound to `action` in `context`, for hints.
     pub fn hint(&self, context: Context, action: Action) -> Option<String> {
-        let find = |context: Context| {
-            self.bindings(context)
+        let find = |source: Context| {
+            self.bindings(source)
                 .find(|b| b.action == action)
-                .and_then(|b| b.keys.first())
+                .and_then(|b| {
+                    b.keys
+                        .iter()
+                        .find(|key| self.resolve(context, **key) == Some(action))
+                })
                 .map(Key::label)
         };
         find(context).or_else(|| context.inherits_global().then(|| find(Context::Global))?)
@@ -848,6 +852,7 @@ mod tests {
             map.resolve(Context::Viewer, key("ctrl+j")),
             Some(Action::NextHunk)
         );
+        assert_eq!(map.hint(Context::Viewer, Action::ToggleComments), None);
         assert_eq!(map.resolve(Context::Viewer, key("n")), None);
         assert_eq!(map.resolve(Context::Viewer, key("w")), None);
         assert_eq!(

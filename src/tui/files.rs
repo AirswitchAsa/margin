@@ -140,7 +140,7 @@ impl FilesState {
         if self.all {
             paths.extend(all_files.iter().map(String::as_str));
         }
-        match self.filter.as_deref().filter(|query| !query.is_empty()) {
+        match self.filter.as_deref() {
             Some(query) => {
                 let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
                 let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
@@ -294,7 +294,8 @@ pub fn render(
         let count = (node.comments > 0 && (!node.is_dir || !node.expanded))
             .then(|| node.comments.to_string());
         let right_width = right.len() + count.as_ref().map_or(0, |c| c.len() + 1);
-        let indent = 1 + node.depth * 2;
+        let indent =
+            (1 + node.depth * 2).min((area.width as usize).saturating_sub(right_width + 9).max(1));
         let glyph = match (node.is_dir, node.expanded) {
             (true, true) => "▾ ",
             (true, false) => "▸ ",

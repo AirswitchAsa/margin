@@ -107,7 +107,8 @@ pub const PALETTES: [Palette; 10] = [
 ];
 
 pub fn builtin_names() -> Vec<&'static str> {
-    std::iter::once("terminal")
+    ["auto", "terminal"]
+        .into_iter()
         .chain(PALETTES.iter().map(|p| p.name))
         .collect()
 }
@@ -139,7 +140,7 @@ fn to_indexed((r, g, b): Rgb) -> Color {
         LEVELS[bi as usize],
     );
     let average = (u16::from(r) + u16::from(g) + u16::from(b)) / 3;
-    let gray_step = ((average.saturating_sub(8)) / 10).min(23) as u8;
+    let gray_step = ((average.saturating_sub(3)) / 10).min(23) as u8;
     let gray = 8 + gray_step * 10;
     let distance = |c: Rgb| {
         let d = |x: u8, y: u8| (i32::from(x) - i32::from(y)).pow(2);
@@ -264,84 +265,93 @@ impl Theme {
     /// text stays in the sixteen ANSI colours, and the backgrounds that
     /// give the interface depth are blended from the reported pair.
     pub fn terminal_on(paper: Rgb, ink: Rgb) -> Theme {
-        let c = |(r, g, b): Rgb| Color::Rgb(r, g, b);
-        let light = is_light(paper);
-        let (add, remove, amber, accent) = if light {
-            (rgb(0x1a7f37), rgb(0xcf222e), rgb(0x94660a), rgb(0x0969da))
-        } else {
-            (rgb(0x3fb950), rgb(0xf85149), rgb(0xe6bd6c), rgb(0x58a6ff))
-        };
+        let base = Self::paper_palette(Some(paper));
+        let shades = Self::from_palette(&Palette {
+            paper,
+            ink,
+            ..*base
+        });
         Theme {
-            muted: c(blend(ink, paper, 0.52)),
-            border: c(blend(ink, paper, 0.2)),
-            selection: c(blend(accent, paper, 0.26)),
-            cursor: c(blend(ink, paper, 0.09)),
-            surface: c(blend(ink, paper, 0.05)),
-            hover: c(blend(ink, paper, 0.13)),
-            diff_added_bg: c(blend(add, paper, 0.13)),
-            diff_deleted_bg: c(blend(remove, paper, 0.13)),
-            diff_added_emphasis: c(blend(add, paper, 0.32)),
-            diff_deleted_emphasis: c(blend(remove, paper, 0.32)),
-            comment_resolved: c(blend(ink, paper, 0.42)),
-            search_match: c(blend(amber, paper, 0.38)),
+            muted: shades.muted,
+            border: shades.border,
+            selection: shades.selection,
+            cursor: shades.cursor,
+            surface: shades.surface,
+            hover: shades.hover,
+            diff_added_bg: shades.diff_added_bg,
+            diff_deleted_bg: shades.diff_deleted_bg,
+            diff_added_emphasis: shades.diff_added_emphasis,
+            diff_deleted_emphasis: shades.diff_deleted_emphasis,
+            comment_resolved: shades.comment_resolved,
+            search_match: shades.search_match,
             ..Theme::terminal()
         }
     }
 
+    fn paper_palette(background: Option<Rgb>) -> &'static Palette {
+        let light = background.is_some_and(is_light);
+        PALETTES
+            .iter()
+            .find(|p| is_light(p.paper) == light)
+            .expect("light and dark palettes")
+    }
+
     pub fn from_palette(p: &Palette) -> Theme {
         let c = |(r, g, b): Rgb| Color::Rgb(r, g, b);
-        let amber = if is_light(p.paper) {
-            rgb(0x94660a)
-        } else {
-            rgb(0xe6bd6c)
-        };
-        let warning = blend(amber, p.ink, 0.8);
-        let function = if is_light(p.accent) && is_light(p.paper) {
-            p.secondary
-        } else {
-            p.accent
-        };
+        let light = is_light(p.paper);
+        let tint = |seed, weight| c(blend(seed, p.paper, weight));
+        let ink = tint(p.ink, if light { 0.88 } else { 0.84 });
+        let tone = |seed| tint(blend(seed, p.ink, 0.82), if light { 0.96 } else { 0.90 });
+        let accent = blend(p.accent, p.progress, 0.55);
+        let surface = blend(p.ink, p.secondary, 0.65);
+        let focus = tone(p.progress);
+        let warning = tone(blend(p.remove, p.secondary, 0.6));
+        let added = tone(p.add);
+        let deleted = tone(p.remove);
+        let secondary = tone(p.secondary);
+        let muted = tint(p.ink, if light { 0.72 } else { 0.68 });
         Theme {
             name: p.name.to_owned(),
             background: c(p.paper),
-            foreground: c(p.ink),
-            muted: c(blend(p.ink, p.paper, 0.52)),
-            border: c(blend(p.ink, p.paper, 0.2)),
-            focus: c(p.progress),
-            selection: c(blend(p.accent, p.paper, 0.3)),
-            cursor: c(blend(p.ink, p.paper, 0.09)),
-            surface: c(blend(p.ink, p.paper, 0.05)),
-            hover: c(blend(p.ink, p.paper, 0.13)),
-            diff_added_bg: c(blend(p.add, p.paper, 0.13)),
-            diff_deleted_bg: c(blend(p.remove, p.paper, 0.13)),
-            diff_added_fg: c(p.add),
-            diff_deleted_fg: c(p.remove),
-            diff_added_emphasis: c(blend(p.add, p.paper, 0.32)),
-            diff_deleted_emphasis: c(blend(p.remove, p.paper, 0.32)),
-            comment_marker: c(p.secondary),
-            comment_selected: c(p.progress),
-            comment_resolved: c(blend(p.ink, p.paper, 0.42)),
-            comment_outdated: c(warning),
-            success: c(p.add),
-            warning: c(warning),
-            error: c(p.remove),
-            search_match: c(blend(amber, p.paper, 0.38)),
+            foreground: ink,
+            muted,
+            border: tint(surface, 0.24),
+            focus,
+            selection: tint(accent, 0.21),
+            cursor: tint(accent, 0.14),
+            surface: tint(surface, 0.055),
+            hover: tint(surface, 0.10),
+            diff_added_bg: tint(p.add, 0.13),
+            diff_deleted_bg: tint(p.remove, 0.13),
+            diff_added_fg: added,
+            diff_deleted_fg: deleted,
+            diff_added_emphasis: tint(p.add, 0.24),
+            diff_deleted_emphasis: tint(p.remove, 0.24),
+            comment_marker: secondary,
+            comment_selected: focus,
+            comment_resolved: muted,
+            comment_outdated: warning,
+            success: added,
+            warning,
+            error: deleted,
+            search_match: tint(p.keyword, 0.28),
             syntax: [
-                c(p.ink),
-                c(blend(p.ink, p.paper, 0.6)),
-                c(p.keyword),
-                c(blend(p.ink, p.paper, 0.83)),
-                c(p.secondary),
-                c(function),
-                c(p.secondary),
-                c(p.add),
-                c(p.remove),
+                ink,
+                muted,
+                tone(p.keyword),
+                tint(p.ink, 0.78),
+                secondary,
+                focus,
+                secondary,
+                added,
+                deleted,
             ],
         }
     }
 
     pub fn builtin(name: &str) -> Option<Theme> {
         let name = match name.to_ascii_lowercase().as_str() {
+            "auto" => return Some(Self::from_palette(Self::paper_palette(None))),
             "dark" => "sumi".to_owned(),
             "light" => "washi".to_owned(),
             other => other.to_owned(),
@@ -451,6 +461,13 @@ impl Theme {
                 Theme::from_toml(name, &text)
                     .with_context(|| format!("invalid theme {}", path.display()))?
             }
+            None if name.eq_ignore_ascii_case("auto") => {
+                if depth == ColorDepth::Ansi {
+                    Theme::terminal()
+                } else {
+                    Self::from_palette(Self::paper_palette(terminal.map(|(bg, _)| bg)))
+                }
+            }
             None if name.eq_ignore_ascii_case("terminal") && terminal.is_some() => {
                 let (paper, ink) = terminal.unwrap_or_default();
                 Theme::terminal_on(paper, ink)
@@ -543,11 +560,28 @@ mod tests {
 
     #[test]
     fn every_builtin_theme_resolves() {
-        for name in builtin_names() {
+        for name in builtin_names().into_iter().filter(|n| *n != "auto") {
             assert_eq!(Theme::builtin(name).unwrap().name, name);
         }
         assert_eq!(Theme::builtin("dark").unwrap().name, "sumi");
         assert!(Theme::builtin("nope").is_none());
+    }
+
+    #[test]
+    fn auto_matches_terminal_brightness_and_respects_colour_depth() {
+        let light = Some(((249, 249, 249), (0, 0, 0)));
+        let dark = Some(((15, 15, 15), (240, 240, 240)));
+        for (background, expected) in [(light, "sora"), (dark, "yozora"), (None, "yozora")] {
+            let theme = Theme::load("auto", None, ColorDepth::TrueColor, background).unwrap();
+            assert_eq!(theme.name, expected);
+            assert!(matches!(theme.background, Color::Rgb(..)));
+        }
+        let indexed = Theme::load("auto", None, ColorDepth::Indexed, light).unwrap();
+        assert!(matches!(indexed.background, Color::Indexed(_)));
+        assert_eq!(
+            Theme::load("auto", None, ColorDepth::Ansi, light).unwrap(),
+            Theme::terminal()
+        );
     }
 
     #[test]
@@ -578,7 +612,7 @@ mod tests {
         let Color::Rgb(r, g, b) = deep.surface else {
             panic!("expected rgb");
         };
-        assert!(r > 0x10 && r < 0x30 && r == g && g == b);
+        assert!(r > 0x10 && r < 0x30 && r.abs_diff(g) <= 3 && g.abs_diff(b) <= 3);
         let Color::Rgb(r, g, b) = deep.diff_added_bg else {
             panic!("expected rgb");
         };

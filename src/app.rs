@@ -1,9 +1,13 @@
+mod loader;
+use loader::Request;
+pub use loader::{Loader, Msg, Scan, scan};
+
 use crate::action::{Action, Context, Key, KeyMap};
 use crate::config::Config;
-use crate::document::source::HighlightCache;
+
 use crate::document::{self, FileData, FileEntry, Pos, ViewMode, selection};
 use crate::editor::{self, EditorCommand};
-use crate::git::{ChangedFile, Repo, Scope, ScopeSpec, diff, files};
+use crate::git::{ChangedFile, Repo, Scope, ScopeSpec, diff};
 use crate::review::anchor::{self, NewAnchor};
 use crate::review::{self, Comment, Resolution, Session, Side, Store, UiState};
 use crate::tui::comment_editor::{EditTarget, EditorState, TextArea};
@@ -16,148 +20,14 @@ use crate::tui::viewer::{self, Draft, Marker, Place, Reveal, Tab, ViewerState};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use std::collections::VecDeque;
+
 use std::sync::Arc;
-use std::sync::mpsc::{self, Sender};
+
 use std::time::{Duration, Instant};
 
 const SCAN_DEBOUNCE: Duration = Duration::from_millis(200);
 const UI_SAVE_DELAY: Duration = Duration::from_millis(800);
 const WHEEL_LINES: usize = 3;
-
-pub struct Scan {
-    pub scope: Scope,
-    pub changed: Vec<ChangedFile>,
-    pub all_files: Vec<String>,
-}
-
-pub fn scan(repo: &Repo, spec: &ScopeSpec) -> Result<Scan> {
-    let scope = Scope::resolve(repo, spec)?;
-    let changed = files::changed_files(repo, &scope)?;
-    let all_files = files::all_files(repo, &scope)?;
-    Ok(Scan {
-        scope,
-        changed,
-        all_files,
-    })
-}
-
-pub enum Msg {
-    Scanned { seq: u64, result: Result<Scan> },
-    File { seq: u64, data: Arc<FileData> },
-    RepoChanged,
-    StateChanged,
-}
-
-enum Request {
-    Scan {
-        seq: u64,
-    },
-    File {
-        seq: u64,
-        entry: Box<FileEntry>,
-        scope: Box<Scope>,
-    },
-}
-
-struct Work {
-    repo: Repo,
-    spec: ScopeSpec,
-    context: u32,
-    cache: HighlightCache,
-}
-
-impl Work {
-    fn run(&mut self, request: Request) -> Msg {
-        match request {
-            Request::Scan { seq } => Msg::Scanned {
-                seq,
-                result: scan(&self.repo, &self.spec),
-            },
-            Request::File { seq, entry, scope } => Msg::File {
-                seq,
-                data: Arc::new(document::load(
-                    &self.repo,
-                    &scope,
-                    &entry,
-                    self.context,
-                    &mut self.cache,
-                )),
-            },
-        }
-    }
-}
-
-/// Runs Git and highlighting work off the input path. Requests that were
-/// superseded while queued are dropped before any work is done.
-pub struct Loader(LoaderKind);
-
-enum LoaderKind {
-    Threaded(Sender<Request>),
-    Inline(Box<Work>, VecDeque<Msg>),
-}
-
-impl Loader {
-    pub fn threaded(repo: &Repo, spec: &ScopeSpec, context: u32, results: Sender<Msg>) -> Loader {
-        let (tx, rx) = mpsc::channel::<Request>();
-        let mut work = Work::new(repo, spec, context);
-        std::thread::spawn(move || {
-            while let Ok(first) = rx.recv() {
-                let (mut scan, mut file) = (None, None);
-                for request in std::iter::once(first).chain(rx.try_iter()) {
-                    match request {
-                        Request::Scan { .. } => scan = Some(request),
-                        Request::File { .. } => file = Some(request),
-                    }
-                }
-                for request in scan.into_iter().chain(file) {
-                    if results.send(work.run(request)).is_err() {
-                        return;
-                    }
-                }
-            }
-        });
-        Loader(LoaderKind::Threaded(tx))
-    }
-
-    /// Executes requests immediately on the calling thread; used by tests.
-    pub fn inline(repo: &Repo, spec: &ScopeSpec, context: u32) -> Loader {
-        Loader(LoaderKind::Inline(
-            Box::new(Work::new(repo, spec, context)),
-            VecDeque::new(),
-        ))
-    }
-
-    fn request(&mut self, request: Request) {
-        match &mut self.0 {
-            LoaderKind::Threaded(tx) => {
-                let _ = tx.send(request);
-            }
-            LoaderKind::Inline(work, queue) => {
-                let msg = work.run(request);
-                queue.push_back(msg);
-            }
-        }
-    }
-
-    fn take(&mut self) -> Option<Msg> {
-        match &mut self.0 {
-            LoaderKind::Threaded(_) => None,
-            LoaderKind::Inline(_, queue) => queue.pop_front(),
-        }
-    }
-}
-
-impl Work {
-    fn new(repo: &Repo, spec: &ScopeSpec, context: u32) -> Work {
-        Work {
-            repo: repo.clone(),
-            spec: spec.clone(),
-            context,
-            cache: HighlightCache::default(),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -396,12 +266,16 @@ impl App {
                 self.rebuild_files();
                 let markers = self.markers();
                 if self.viewer.markers != markers {
+                    self.drag = None;
                     self.viewer.markers = markers;
                     self.viewer.refresh_rows();
                 }
                 let visible = self.panel.visible(&self.comments);
                 if self.panel.selected_index(&visible).is_none() {
                     self.panel.selected = None;
+                    if self.focus == Focus::Comments {
+                        self.ensure_comment_selection();
+                    }
                 }
             }
             Err(err) => self.error(format!("{err:#}")),
@@ -526,6 +400,7 @@ impl App {
             return;
         }
         let has_diff = data.has_diff();
+        self.drag = None;
         self.viewer.data = Some(data);
         self.viewer.markers = self.markers();
         match intent {
@@ -622,6 +497,7 @@ impl App {
         let entry = self.entry_for(path);
         self.viewer.entry = Some(entry.clone());
         self.viewer.data = None;
+        self.drag = None;
         self.viewer.markers.clear();
         self.viewer.clear_rows();
         self.viewer.loading = true;
@@ -651,7 +527,11 @@ impl App {
                 show_comments: self.show_comments,
                 files_width: self.files_width,
                 comments_width: self.comments_width,
-                focus: self.focus,
+                focus: if matches!(self.modal, Modal::Editor(_)) {
+                    Focus::Viewer
+                } else {
+                    self.focus
+                },
             },
         )
     }
@@ -692,7 +572,7 @@ impl App {
     }
 
     /// Whether the diff can be shown side by side in `area`.
-    fn split_fits(&self, area: Rect) -> bool {
+    pub(crate) fn split_fits(&self, area: Rect) -> bool {
         area.width >= viewer::MIN_SPLIT_WIDTH
             && self
                 .viewer
@@ -757,6 +637,8 @@ impl App {
 
     pub fn handle_key(&mut self, event: KeyEvent) {
         self.dirty = true;
+        self.hover = None;
+        self.drag = None;
         let key = Key::from_event(event);
         if let Some(action) = self.keymap.resolve(self.context(), key) {
             self.dispatch(action);
@@ -932,7 +814,10 @@ impl App {
                         self.open_file(&node.path, None, None);
                         self.set_focus(Focus::Viewer);
                     }
-                    (Action::Expand, true, true) => self.files.move_by(1),
+                    (Action::Expand, true, true) => {
+                        self.files.move_by(1);
+                        self.preview_selected();
+                    }
                     (Action::Expand | Action::Select, true, false) => {
                         self.files.collapsed.remove(&node.path);
                         self.rebuild_files();
@@ -1056,10 +941,12 @@ impl App {
                 match self.viewer.mode {
                     ViewMode::Diff => self.viewer.set_mode(ViewMode::Source),
                     ViewMode::Source if has_diff => self.viewer.set_mode(ViewMode::Diff),
-                    ViewMode::Source => self.info("This file has no changes in the review scope"),
+                    ViewMode::Source => self.info("No changes in this file"),
                 }
             }
-            Action::ToggleSplit => self.set_split(!self.viewer.split),
+            Action::ToggleSplit => {
+                self.set_split(self.viewer.mode == ViewMode::Source || !self.viewer.split)
+            }
             Action::ExpandContext => {
                 if self.viewer.comment_at_cursor().is_some() {
                     self.toggle_comments_at_cursor();
@@ -1110,43 +997,35 @@ impl App {
     }
 
     fn set_split(&mut self, split: bool) {
-        self.viewer.split = split;
         if split {
-            if self.viewer.mode == ViewMode::Source
-                && self.viewer.data.as_ref().is_some_and(|d| d.has_diff())
+            if !self
+                .viewer
+                .data
+                .as_ref()
+                .is_some_and(|data| data.has_diff() && data.old.is_some() && data.new.is_some())
             {
-                self.viewer.set_mode(ViewMode::Diff);
+                return self.info("Split needs both file versions");
             }
+            self.viewer.set_mode(ViewMode::Diff);
             if self
                 .layout()
                 .viewer
-                .is_some_and(|area| !self.split_fits(area))
+                .is_some_and(|area| area.width < viewer::MIN_SPLIT_WIDTH)
             {
-                self.info(
-                    "Side by side needs a modified file and a wider viewer; hide a panel to make room",
-                );
+                self.info("Split needs 60 columns. Try hiding a panel");
             }
         }
+        self.viewer.split = split;
         self.viewer.reveal = Reveal::Nearest;
         self.ui_changed();
     }
 
-    /// Ids of the comment under the cursor, or of those on the cursor line.
     fn comments_at_cursor(&self) -> Vec<String> {
-        if let Some(id) = self.viewer.comment_at_cursor() {
-            return vec![id.to_owned()];
-        }
-        let Some(row) = self.viewer.rows.get(self.viewer.cursor) else {
-            return Vec::new();
-        };
-        let mut markers: Vec<&Marker> = self
-            .viewer
-            .markers
-            .iter()
-            .filter(|marker| marker.covers(row))
-            .collect();
-        markers.sort_by_key(|marker| self.panel.selected.as_deref() != Some(marker.id.as_str()));
-        markers.into_iter().map(|m| m.id.clone()).collect()
+        self.viewer
+            .comments_at_cursor(self.panel.selected.as_deref())
+            .into_iter()
+            .map(|m| m.id.clone())
+            .collect()
     }
 
     fn toggle_comments_at_cursor(&mut self) {
@@ -1191,6 +1070,7 @@ impl App {
             self.viewer.cursor = row;
         }
         self.viewer.reveal = Reveal::Nearest;
+        self.status = None;
         self.modal = Modal::Editor(editor);
     }
 
@@ -1227,7 +1107,7 @@ impl App {
             }
         }
         let Some(data) = self.viewer.data.clone().filter(|d| d.note.is_none()) else {
-            return self.warn("Nothing here to comment on; use a file comment instead");
+            return self.warn("Select a code line or comment on the file");
         };
         let (low, high) = self.viewer.selection_bounds();
         let resolved = if self.viewer.split_active {
@@ -1315,7 +1195,7 @@ impl App {
             return;
         };
         if editor.text.is_blank() {
-            return self.warn("Empty comments are not allowed");
+            return self.warn("Write a comment before saving");
         }
         let body = editor.text.text();
         let result = match &editor.target {
@@ -1328,8 +1208,7 @@ impl App {
             EditTarget::Range { path, side, range } => {
                 let snapshot = self.viewer.data.as_ref().and_then(|d| d.snapshot(*side));
                 let Some(snapshot) = snapshot else {
-                    return self
-                        .error("The file changed underneath the draft; reopen it and retry");
+                    return self.error("Source unavailable. Keep the draft and retry");
                 };
                 let blob_oid = snapshot
                     .revision
@@ -1358,13 +1237,12 @@ impl App {
 
     // ---- comments ---------------------------------------------------
 
-    fn selected_comment(&self) -> Option<Comment> {
+    pub(crate) fn selected_comment(&self) -> Option<&Comment> {
         let id = self.panel.selected.as_deref()?;
         self.panel
             .visible(&self.comments)
             .into_iter()
             .find(|c| c.id == id)
-            .cloned()
     }
 
     fn move_comment(&mut self, step: isize) {
@@ -1400,7 +1278,7 @@ impl App {
         self.open_file(&path, target, None);
         if comment.is_outdated() {
             self.warn(format!(
-                "{} is outdated: its original code is no longer at this location",
+                "{} is outdated. Showing its original location",
                 comment.id
             ));
         }
@@ -1416,7 +1294,7 @@ impl App {
                 self.ui_changed();
             }
             _ => {
-                let Some(comment) = self.selected_comment() else {
+                let Some(comment) = self.selected_comment().cloned() else {
                     return self.info("No comment selected");
                 };
                 match action {
@@ -1554,18 +1432,24 @@ impl App {
             (Action::NextResult, Focus::Comments) => self.move_comment(1),
             (Action::PreviousResult, Focus::Comments) => self.move_comment(-1),
             (Action::Confirm, Focus::Files) => {
-                let chosen = self.files.selected_node().map(|node| node.path.clone());
+                let Some(path) = self
+                    .files
+                    .selected_node()
+                    .filter(|n| !n.is_dir)
+                    .map(|node| node.path.clone())
+                else {
+                    return;
+                };
                 self.modal = Modal::None;
                 self.files.filter = None;
                 self.rebuild_files();
-                if let Some(path) = chosen {
-                    self.reveal_in_files(&path);
-                    self.open_file(&path, None, None);
-                }
+                self.reveal_in_files(&path);
+                self.open_file(&path, None, None);
+                self.set_focus(Focus::Viewer);
             }
             (Action::Confirm, Focus::Comments) => {
                 self.modal = Modal::None;
-                if let Some(comment) = self.selected_comment() {
+                if let Some(comment) = self.selected_comment().cloned() {
                     self.select_comment(&comment);
                 }
             }
@@ -1613,9 +1497,7 @@ impl App {
             };
             let full = root.join(&relative);
             if !full.is_file() {
-                return self.error(format!(
-                    "{relative} does not exist in the working tree, so it cannot be opened for editing"
-                ));
+                return self.error(format!("Missing from the working tree: {relative}"));
             }
             if self.viewer.path() == Some(relative.as_str()) {
                 (line, note) = self.editor_line(&relative);
@@ -1630,7 +1512,12 @@ impl App {
         };
         match editor::command(&self.config.editor, &env, &target) {
             Err(err) => self.error(format!("{err:#}")),
-            Ok(command) if command.terminal => self.terminal_editor = Some(command),
+            Ok(command) if command.terminal => {
+                if let Some(note) = note {
+                    self.info(note);
+                }
+                self.terminal_editor = Some(command);
+            }
             Ok(command) => match editor::spawn_detached(&command, &root) {
                 Ok(()) => {
                     self.info(note.unwrap_or_else(|| format!("Opened in {}", command.argv[0])))
@@ -1659,10 +1546,7 @@ impl App {
             } else {
                 (
                     1,
-                    Some(
-                        "Viewing a historical revision that differs from the working tree; opened without a line position"
-                            .to_owned(),
-                    ),
+                    Some("Revision differs. Opened the working file at line 1".to_owned()),
                 )
             };
         }
@@ -1722,6 +1606,7 @@ impl App {
             self.hover = Some((x, y));
             return;
         }
+        self.hover = Some((x, y));
         let was_dirty = std::mem::replace(&mut self.dirty, true);
         let in_body = y >= layout.body.y && y < layout.body.y + layout.body.height;
         match event.kind {
@@ -1770,7 +1655,13 @@ impl App {
                 }
                 Some(Drag::Select(origin)) => {
                     if let Some(area) = layout.viewer
-                        && let Some(row) = self.viewer_row_at(area, x, y)
+                        && let Some(row) = self.viewer_row_at(area, x, y).or_else(|| {
+                            if self.viewer.split_active {
+                                return None;
+                            }
+                            self.viewer.rows.iter().rposition(document::Row::is_source)
+                        })
+                        && self.viewer.rows[row].is_source()
                     {
                         self.viewer.cursor = row;
                         self.viewer.selection = (row != origin).then_some(origin);
@@ -1839,7 +1730,7 @@ impl App {
             match viewer::tab_at(area, x) {
                 Some(Tab::File) => self.viewer.set_mode(ViewMode::Source),
                 Some(_) if !has_diff => {
-                    self.info("This file has no changes in the review scope");
+                    self.info("No changes in this file");
                 }
                 Some(Tab::Diff) => {
                     self.viewer.set_mode(ViewMode::Diff);
@@ -1876,7 +1767,8 @@ impl App {
                 self.toggle_comments_at_cursor();
                 self.viewer.reveal = Reveal::None;
             }
-            _ => self.drag = Some(Drag::Select(row)),
+            _ if self.viewer.rows[row].is_source() => self.drag = Some(Drag::Select(row)),
+            _ => {}
         }
         self.follow_comment_under_cursor();
         self.ui_changed();
@@ -1911,10 +1803,15 @@ impl App {
             cursor_side: pos.map(|p| p.side),
             cursor_line: pos.map(|p| p.line),
             all_files: self.files.all,
-            show_files: Some(self.show_files),
-            show_comments: Some(self.show_comments),
-            file_panel_width: self.files_width,
-            comment_panel_width: self.comments_width,
+            show_files: (self.show_files != self.config.ui.show_files).then_some(self.show_files),
+            show_comments: (self.show_comments != self.config.ui.show_comments)
+                .then_some(self.show_comments),
+            file_panel_width: self
+                .files_width
+                .filter(|_| self.files_width != self.config.ui.file_panel_width),
+            comment_panel_width: self
+                .comments_width
+                .filter(|_| self.comments_width != self.config.ui.comment_panel_width),
             collapsed_dirs: self.files.collapsed.iter().cloned().collect(),
             show_resolved: self.panel.show_resolved,
             wrap: (self.viewer.wrap != self.config.ui.wrap_lines).then_some(self.viewer.wrap),

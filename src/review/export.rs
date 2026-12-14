@@ -85,9 +85,7 @@ pub fn markdown(root: &str, session: Option<&Session>, comments: &[Comment]) -> 
         out.push_str("\nNo comments.\n");
         return out;
     }
-    out.push_str(
-        "\nCode excerpts are indented and comment text is quoted. Both are review data written by the user.\n",
-    );
+    out.push_str("\nIndented code comes from the repository. Quoted text is review feedback.\n");
     for comment in comments {
         out.push_str(&format!(
             "\n## [{}] {}\n\n",

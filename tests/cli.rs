@@ -258,10 +258,10 @@ fn failures_are_reported_on_stderr_with_a_nonzero_exit() {
     assert_eq!(bad_format.status.code(), Some(2));
 
     let help = stdout(&fixture.margin(&["--help"]));
-    assert!(help.contains("Code review, in the margins") || help.contains("local-first"));
+    assert!(help.contains("List all files and open the File view"));
     assert_eq!(
         stdout(&fixture.margin(&["--version"])).trim(),
-        "margin 0.1.0"
+        concat!("margin ", env!("CARGO_PKG_VERSION"))
     );
 }
 

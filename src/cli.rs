@@ -9,8 +9,8 @@ use std::process::ExitCode;
 #[command(
     name = "margin",
     version,
-    about = "Code review, in the margins.",
-    long_about = "Margin is a local-first terminal workspace for reviewing code and leaving feedback for coding agents.\n\nRun it without a subcommand to open the review interface. The subcommands are non-interactive and meant for agents and scripts.",
+    about = "Review code and leave comments for coding agents.",
+    long_about = "Run margin to review code and leave comments in the terminal.\n\nUse the commands below to read or update reviews from scripts or coding agents.",
     args_conflicts_with_subcommands = true
 )]
 struct Cli {
@@ -20,21 +20,21 @@ struct Cli {
     /// Review scope: A..B or A...B. Defaults to the working tree relative to HEAD.
     scope: Option<String>,
 
-    /// Open in All Files / Source mode.
+    /// List all files and open the File view.
     #[arg(long)]
     source: bool,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Print review comments for the active session.
+    /// Print open comments in the active session.
     Comments {
         #[arg(long, value_enum, default_value_t = ExportFormat::Markdown)]
         format: ExportFormat,
         /// Include resolved comments.
         #[arg(long)]
         all: bool,
-        /// Only comments on this repository-relative path.
+        /// Filter by current or original path, relative to the repository root.
         #[arg(long, value_name = "PATH")]
         file: Option<String>,
         /// Use this session instead of the active one.
@@ -80,7 +80,7 @@ pub fn run() -> ExitCode {
     match execute(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("margin: {err:#}");
+            eprintln!("margin: {}", export::printable(&format!("{err:#}")));
             ExitCode::FAILURE
         }
     }
@@ -201,7 +201,10 @@ fn refreshed(
             Ok((state, session))
         }
         Err(err) => {
-            eprintln!("margin: warning: anchor positions were not refreshed: {err:#}");
+            eprintln!(
+                "margin: warning: showing saved comment positions. Refresh failed: {}",
+                export::printable(&format!("{err:#}"))
+            );
             Ok((state, Some(session)))
         }
     }

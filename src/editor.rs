@@ -75,12 +75,16 @@ fn from_environment(value: &str) -> Option<Templates> {
     })
 }
 
-fn templates(config: &EditorConfig, env: &dyn Fn(&str) -> Option<String>) -> Templates {
+fn templates(config: &EditorConfig, env: &dyn Fn(&str) -> Option<String>, file: bool) -> Templates {
     let fallback = ["VISUAL", "EDITOR"]
         .iter()
         .filter_map(|name| env(name))
         .find_map(|value| from_environment(&value));
-    let configured = config.file.is_some() || config.directory.is_some();
+    let configured = if file {
+        config.file.is_some()
+    } else {
+        config.directory.is_some()
+    };
     Templates {
         file: config
             .file
@@ -106,7 +110,7 @@ pub fn command(
     env: &dyn Fn(&str) -> Option<String>,
     target: &Target<'_>,
 ) -> Result<EditorCommand> {
-    let templates = templates(config, env);
+    let templates = templates(config, env, target.file.is_some());
     let template = if target.file.is_some() {
         templates.file
     } else {
@@ -229,6 +233,16 @@ mod tests {
         let cmd = command(&EditorConfig::default(), &env, &target(Some(file))).unwrap();
         assert_eq!(cmd.argv, ["nvim", "-u", "NONE", "+42", "/work/x.rs"]);
         assert!(cmd.terminal);
+        let config = EditorConfig {
+            directory: Some(strings(&["open", "{directory}"])),
+            ..Default::default()
+        };
+        assert!(
+            command(&config, &env, &target(Some(file)))
+                .unwrap()
+                .terminal
+        );
+        assert!(!command(&config, &env, &target(None)).unwrap().terminal);
         let gui = |name: &str| (name == "VISUAL").then(|| "code".to_owned());
         let cmd = command(&EditorConfig::default(), &gui, &target(Some(file))).unwrap();
         assert_eq!(cmd.argv, ["code", "-g", "/work/x.rs:42"]);

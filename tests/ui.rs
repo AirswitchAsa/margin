@@ -1,13 +1,12 @@
 mod common;
 
-use common::{Fixture, buffer, comment, find, has, numbered, press, screen, type_text};
+use common::{Fixture, buffer, comment, find, has, press, screen, type_text};
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use margin::app::{App, Modal, Msg};
 use margin::config::Config;
 use margin::document::{Pos, ViewMode};
 use margin::review::{AnchorStatus, LineRange, Side};
 use margin::tui::layout::Focus;
-use ratatui::style::Color;
 
 const WIDE: (u16, u16) = (110, 28);
 
@@ -70,7 +69,7 @@ fn renders_three_panels_with_header_and_footer() {
     let mut app = fixture.app();
     let rows = wide(&mut app);
     assert!(rows[0].starts_with(" margin / project"));
-    assert!(rows[0].ends_with("HEAD → working tree · 3 files · 0 open"));
+    assert!(rows[0].ends_with("HEAD → working tree · 3 changed · 0 open"));
     assert!(rows[1].chars().all(|c| c == '─'));
     let titles = &rows[2];
     assert!(titles.contains("Changes  All"));
@@ -95,8 +94,8 @@ fn renders_three_panels_with_header_and_footer() {
     assert!(footer.starts_with("  c  Comment   v  Select"));
     assert!(footer.contains("?  Help   q  Quit"));
     let footer = screen(&mut app, 160, 30).pop().unwrap();
-    assert!(footer.contains("e  Editor   E  Open folder"));
-    assert!(footer.ends_with("All saved"));
+    assert!(footer.contains("e  Open editor   E  Open folder"));
+    assert!(footer.contains("tab  Next panel"));
 }
 
 #[test]
@@ -109,18 +108,18 @@ fn focus_moves_between_panels_and_is_visible() {
         let (x, y) = position(&rows, needle);
         buffer(app, WIDE.0, WIDE.1)[(x, y)].fg
     };
-    assert_eq!(title_color(&mut app, "src/cache.rs"), Color::Cyan);
-    assert_ne!(title_color(&mut app, "Comments"), Color::Cyan);
+    assert_eq!(title_color(&mut app, "src/cache.rs"), app.theme.focus);
+    assert_ne!(title_color(&mut app, "Comments"), app.theme.focus);
 
     press(&mut app, &["tab"]);
     assert_eq!(app.focus, Focus::Comments);
-    assert_eq!(title_color(&mut app, "Comments"), Color::Cyan);
-    assert_ne!(title_color(&mut app, "src/cache.rs"), Color::Cyan);
-    assert!(wide(&mut app).last().unwrap().contains("enter  Jump"));
+    assert_eq!(title_color(&mut app, "Comments"), app.theme.focus);
+    assert_ne!(title_color(&mut app, "src/cache.rs"), app.theme.focus);
+    assert!(wide(&mut app).last().unwrap().contains("Show resolved"));
 
     press(&mut app, &["tab"]);
     assert_eq!(app.focus, Focus::Files);
-    assert_eq!(title_color(&mut app, "Changes"), Color::Cyan);
+    assert_eq!(title_color(&mut app, "Changes"), app.theme.focus);
     assert!(wide(&mut app).last().unwrap().contains("enter  Open"));
     press(&mut app, &["shift+tab", "shift+tab"]);
     assert_eq!(app.focus, Focus::Viewer);
@@ -145,7 +144,7 @@ fn files_panel_navigates_changes_and_all_files() {
     let rows = wide(&mut app);
     assert_eq!(app.viewer.path(), Some("src/old.rs"));
     assert!(has(&rows, " 1    - pub fn old() {}"));
-    assert!(has(&rows, "Deleted file · showing historical content from"));
+    assert!(has(&rows, "Deleted file · base"));
     press(&mut app, &["2", "s"]);
     assert_eq!(app.viewer.mode, ViewMode::Source);
     assert!(has(&wide(&mut app), " 1   pub fn old() {}"));
@@ -187,7 +186,7 @@ fn comments_are_created_on_lines_ranges_and_files() {
             .contains("enter  Save   alt+enter  New line   esc  Discard")
     );
     let (_, target) = position(&rows, "self.lookup(key)");
-    let (_, editor) = position(&rows[4..], "Comment on src/cache.rs:5");
+    let (_, editor) = position(&rows[4..], "Write a comment…");
     assert_eq!(editor + 4, target + 1, "the editor opens below its line");
     assert!(rows.last().unwrap().ends_with("Unsaved draft"));
     type_text(&mut app, "Why the fallback?\nq e 123");
@@ -269,7 +268,7 @@ fn invalid_comments_are_rejected_and_drafts_can_be_discarded() {
         wide(&mut app)
             .last()
             .unwrap()
-            .contains("Empty comments are not allowed")
+            .contains("Write a comment before saving")
     );
     type_text(&mut app, "draft");
     press(&mut app, &["esc"]);
@@ -282,7 +281,7 @@ fn invalid_comments_are_rejected_and_drafts_can_be_discarded() {
         wide(&mut app)
             .last()
             .unwrap()
-            .contains("Selection mixes removed and added lines")
+            .contains("Select added or removed lines separately")
     );
     press(&mut app, &["esc"]);
     assert!(app.viewer.selection.is_none());
@@ -295,7 +294,7 @@ fn invalid_comments_are_rejected_and_drafts_can_be_discarded() {
         wide(&mut app)
             .last()
             .unwrap()
-            .contains("No source line here")
+            .contains("Choose a line of code")
     );
     assert!(app.comments.is_empty());
 }
@@ -356,7 +355,7 @@ fn comments_are_shown_inline_and_fold() {
     assert!(!viewer_has(&rows, "with a second line"));
     press(&mut app, &["j"]);
     assert_eq!(app.viewer.comment_at_cursor(), Some("c_01"));
-    assert!(wide(&mut app).last().unwrap().contains("enter  Fold"));
+    assert!(wide(&mut app).last().unwrap().contains("enter  Expand"));
     press(&mut app, &["enter"]);
     assert!(viewer_has(&wide(&mut app), "with a second line"));
 
@@ -437,7 +436,7 @@ fn diffs_can_be_read_side_by_side() {
         wide(&mut app)
             .last()
             .unwrap()
-            .contains("Side by side needs a modified file")
+            .contains("Split needs both file versions")
     );
 }
 
@@ -477,7 +476,7 @@ fn comments_panel_navigates_to_source_without_stealing_focus() {
     assert_eq!(app.viewer.path(), Some("src/cache.rs"));
     let rows = wide(&mut app);
     let (x, y) = position(&rows, "c_01");
-    assert_eq!(buffer(&mut app, WIDE.0, WIDE.1)[(x, y)].fg, Color::Cyan);
+    assert_eq!(buffer(&mut app, WIDE.0, WIDE.1)[(x, y)].fg, app.theme.focus);
 }
 
 #[test]
@@ -557,7 +556,7 @@ fn narrow_terminals_prioritize_the_viewer() {
     assert!(rows[2].contains("Comments") && !rows[2].contains("Diff  Split"));
     let rows = screen(&mut app, 110, 28);
     assert!(rows[2].contains("Changes") && rows[2].contains("Comments"));
-    assert_eq!(screen(&mut app, 12, 3)[0], "Terminal too");
+    assert_eq!(screen(&mut app, 12, 3)[0], "Enlarge term");
 }
 
 #[test]
@@ -621,7 +620,7 @@ fn keybindings_can_be_overridden() {
             .trim_start()
             .starts_with('n')
     );
-    assert!(find(&rows, "Switch between the changes and the whole file").contains("unbound"));
+    assert!(find(&rows, "Switch between Diff and File").contains("unbound"));
     assert!(find(&rows, "Quit").contains("ctrl+q"));
     press(&mut app, &["esc", "ctrl+q"]);
     assert!(app.quit);
@@ -699,7 +698,7 @@ fn external_changes_to_review_state_appear_in_a_running_app() {
     let rows = wide(&mut app);
     assert!(rows[0].ends_with("0 open"));
     assert!(viewer_has(&rows, "▸ c_01  resolved  Resolve me"));
-    assert!(panel_has(&rows, "No comments yet"));
+    assert!(panel_has(&rows, "No open comments"));
     assert!(fixture.margin(&["reopen", "c_01"]).status.success());
     app.handle_msg(Msg::StateChanged);
     assert!(app.comments[0].is_open());
@@ -765,7 +764,11 @@ fn search_works_in_every_panel() {
     };
     assert_eq!(cursor(&app), removed);
     let footer = wide(&mut app).pop().unwrap();
-    assert!(footer.starts_with(" /fetch  1/2   enter  Next"), "{footer}");
+    assert!(footer.contains("up  Previous"));
+    assert!(
+        footer.starts_with(" /fetch  1/2   enter/down  Next"),
+        "{footer}"
+    );
     press(&mut app, &["enter"]);
     assert_eq!(cursor(&app), new_line(6));
     assert!(
@@ -814,8 +817,8 @@ fn historical_scopes_show_committed_content() {
     fixture.write("README.md", "working tree\n");
     let mut app = fixture.app_with(Config::default(), Some("HEAD~1..HEAD"), false);
     let rows = wide(&mut app);
-    assert!(rows[0].ends_with("HEAD~1..HEAD · 1 file · 0 open"));
-    assert!(has(&rows, "Historical content from"));
+    assert!(rows[0].ends_with("HEAD~1..HEAD · 1 changed · 0 open"));
+    assert!(has(&rows, "historical file"));
     assert!(has(&rows, "+ Second version."));
     assert!(!has(&rows, "+ working tree"));
     press(&mut app, &["j"]);
@@ -846,7 +849,7 @@ fn empty_repositories_and_clean_trees_are_handled() {
     let mut app = clean.app();
     assert!(app.files.all, "nothing changed, so all files are listed");
     let rows = wide(&mut app);
-    assert!(rows[0].ends_with("0 files · 0 open"));
+    assert!(rows[0].ends_with("0 changed · 0 open"));
     assert!(has(&rows, "README.md"));
 
     let empty = Fixture::empty();
@@ -982,7 +985,7 @@ fn editors_are_launched_with_substituted_arguments() {
         wide(&mut app)
             .last()
             .unwrap()
-            .contains("does not exist in the working tree")
+            .contains("Missing from the working tree")
     );
 
     config.editor.terminal = Some(false);
@@ -1058,7 +1061,6 @@ fn interface_state_is_restored_on_restart() {
         std::fs::read_to_string(fixture.path(".git/margin/ui-state.json")).unwrap(),
         "not json"
     );
-    let _ = numbered("unused", 1);
 }
 
 #[test]
@@ -1090,7 +1092,9 @@ fn palette_themes_tint_diff_lines_and_fill_the_background() {
 #[test]
 fn pointer_motion_redraws_only_when_the_theme_shows_hover() {
     let fixture = Fixture::with_changes();
-    let mut app = fixture.app();
+    let mut config = Config::default();
+    config.ui.theme = "terminal".into();
+    let mut app = fixture.app_with(config, None, false);
     app.dirty = false;
     mouse(&mut app, MouseEventKind::Moved, 30, 10);
     assert!(!app.dirty);
@@ -1115,7 +1119,7 @@ fn pointer_motion_redraws_only_when_the_theme_shows_hover() {
     let (x, y) = position(&rows, " All ");
     assert_eq!(
         frame[(x - 3, y)].bg,
-        theme.hover,
+        theme.selection,
         "the active tab is filled"
     );
 }
@@ -1135,7 +1139,7 @@ fn every_panel_shows_how_to_quit_and_get_help() {
         }
     }
     press(&mut app, &["1"]);
-    assert!(wide(&mut app).last().unwrap().contains("E  Open folder"));
+    assert!(wide(&mut app).last().unwrap().contains("f  Switch list"));
     press(&mut app, &["?"]);
     let footer = wide(&mut app).pop().unwrap();
     assert!(footer.starts_with("  esc  Close   j  Scroll"));
@@ -1199,4 +1203,65 @@ fn comment_actions_only_target_visible_results() {
     assert_eq!(app.comments.len(), 1);
     assert_eq!(app.comments[0].body, "first");
     assert!(!app.comments[0].is_open());
+}
+
+#[test]
+fn writing_from_a_side_panel_shows_the_editor_on_small_screens() {
+    let fixture = Fixture::with_changes();
+    let mut app = fixture.app();
+    press(&mut app, &["1", "c"]);
+    type_text(&mut app, "A file comment");
+    assert!(has(&screen(&mut app, 40, 14), "A file comment"));
+    press(&mut app, &["enter"]);
+    assert_eq!(app.focus, Focus::Files);
+    press(&mut app, &["3", "c"]);
+    type_text(&mut app, " edited");
+    assert!(has(&screen(&mut app, 40, 14), "A file comment edited"));
+    press(&mut app, &["esc"]);
+    assert_eq!(app.focus, Focus::Comments);
+    assert!(has(&screen(&mut app, 40, 14), "A file comment"));
+}
+
+#[test]
+fn split_context_targets_the_visible_side_and_falls_back_to_diff() {
+    let fixture = Fixture::with_changes();
+    let mut app = fixture.app();
+    press(&mut app, &["]", "t"]);
+    wide(&mut app);
+    press(&mut app, &["k", "h"]);
+    comment(&mut app, "Old context");
+    press(&mut app, &["l"]);
+    comment(&mut app, "New context");
+    press(&mut app, &["h", "x"]);
+    let old = app.comments.iter().find(|c| !c.is_open()).unwrap();
+    assert_eq!(old.body, "Old context");
+    assert_eq!(cursor(&app).side, Side::Old);
+    press(&mut app, &["s", "t"]);
+    wide(&mut app);
+    assert!(app.viewer.split_active);
+    let rows = screen(&mut app, 55, 24);
+    let (x, y) = position(&rows, "Diff");
+    let frame = buffer(&mut app, 55, 24);
+    assert_eq!(frame[(x, y)].bg, app.theme.selection);
+}
+
+#[test]
+fn blank_space_below_the_file_does_not_activate_the_last_row() {
+    let fixture = Fixture::with_changes();
+    let mut app = fixture.app();
+    let rows = wide(&mut app);
+    let (x, y) = position(&rows, "3 unchanged lines");
+    let before = cursor(&app);
+    click(&mut app, x, y + 1);
+    assert_eq!(cursor(&app), before);
+    assert!(has(&wide(&mut app), "3 unchanged lines"));
+}
+
+#[test]
+fn file_search_opens_a_file_even_with_an_empty_query() {
+    let fixture = Fixture::with_changes();
+    let mut app = fixture.app();
+    press(&mut app, &["1", "/", "enter"]);
+    assert_eq!(app.focus, Focus::Viewer);
+    assert!(app.viewer.data.as_ref().unwrap().note.is_none());
 }
